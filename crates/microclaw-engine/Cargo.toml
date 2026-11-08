@@ -1,6 +1,6 @@
 [package]
 name = "microclaw-engine"
-version = "0.11.0"
+version = "0.27.0"
 edition = "2021"
 license.workspace = true
 authors.workspace = true
@@ -19,7 +19,7 @@ sqlite-vec = ["dep:sqlite-vec"]
 journald = ["dep:tracing-journald"]
 
 [dependencies]
-microclaw-core = { version = "0.11.0", path = "../microclaw-core", features = ["http-errors", "sqlite-errors"] }
+microclaw-core = { version = "0.27.0", path = "../microclaw-core", features = ["http-errors", "sqlite-errors"] }
 tokio = { version = "1", features = ["full"] }
 tokio-native-tls = "0.3"
 native-tls = "0.2"
@@ -33,6 +33,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-journald = { version = "0.3", optional = true }
 regex = "1"
 glob = "0.3"
+ignore = "0.4"
 thiserror = "2"
 anyhow = "1"
 async-trait = "0.1"
@@ -75,3 +76,6 @@ sqlite-vec = { version = "0.1.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -10,22 +10,23 @@ MicroClaw develops around a small set of durable priorities instead of promising
 
 ## Current baseline
 
-Version **v0.10.0** defines two product surfaces on one execution model. MicroClaw Server is the supported cross-platform, deployable Agent Runtime. MicroClaw Work is the local-first native GPUI desktop coworker, formally supported on Apple Silicon macOS with Linux and Windows portable previews published on every release. Since v0.10.0 a Work client can pair with a user-owned Server (revocable device credentials) and run tasks there with live progress, cancellation, and approvals.
+MicroClaw ships three products on one execution model. MicroClaw Server is the supported cross-platform, deployable Agent Runtime. MicroClaw Code (`mccode`, preview) is the terminal coding agent, with a themeable full-screen or inline TUI, layered settings with permission rules and hooks, editor integration over ACP, an MCP server and hand-off to a paired Server. `microclaw-sdk` embeds the same Agent Engine in other Rust applications.
 
 ## Active priorities
 
-- Deepen the Work ↔ Server connection: steering and attachments for remote
-  runs, Server-owned scheduling and background survival from Work, and
-  protocol tests that preserve identity, budget, audit, and cancellation.
-- Finish the macOS Work acceptance gates: clean-account install, first task,
-  update/uninstall, VoiceOver, completion notification, and sustained daily use.
-- Deepen the local Workspace loop with repository orientation, clear permission
-  scope, native attachments and background task visibility.
-- Keep Work and Server on one provider-neutral Agent Engine and reduce Work's
-  transitive Server surface without embedding the Web console.
-- Keep Linux x86_64/ARM64 and Windows x86_64 portable Work previews building,
-  launching, and publishing automatically without presenting them as signed
-  production installers.
+- Use MicroClaw Code 0.26 (themes, queue and steer, layered settings,
+  permission rules, hooks, approvals in chat) with real models and fix what
+  that finds; grow `mccode eval` with longer sessions and cases replayed from
+  this repository's bug-fix history, so token use can be measured.
+- Finish the 0.25 gaps: background a running command, rewind the
+  conversation as well as the files, a sub-agent role model, and model prices
+  for cost display.
+- Reach more people: a VS Code integration over ACP and Windows on ARM
+  builds.
+- Close the Windows gap: an OS sandbox for shell commands on Windows
+  (today Windows asks before every command).
+- Keep Server and Code on one provider-neutral Agent Engine, with Code
+  reaching it only through `microclaw-sdk`.
 - Preserve Server support, channels, APIs, scheduling, Web management,
   security boundaries, and recovery on macOS, Linux, and Windows.
 
@@ -33,7 +34,9 @@ Version **v0.10.0** defines two product surfaces on one execution model. MicroCl
 
 MicroClaw does not pursue channel count for its own sake, require a vector database as a core dependency, or allow extensions to bypass runtime governance. New work should strengthen the shared runtime rather than introduce channel-specific agent loops.
 
-The canonical dated plan is
-[`work-server-local-first-plan-2026-08.md`](https://github.com/microclaw/microclaw/blob/main/docs/roadmap/work-server-local-first-plan-2026-08.md).
-Shipped behavior is documented in the [Work guide](./work), main guides, and
+The current plan is
+[next-plan-2026-11-cn.md](https://github.com/microclaw/microclaw/blob/main/docs/roadmap/next-plan-2026-11-cn.md);
+the [MicroClaw Code proposal](https://github.com/microclaw/microclaw/blob/main/docs/roadmap/microclaw-code-proposal-cn.md)
+explains the product line.
+Shipped behavior is documented in the [MicroClaw Code guide](./code), main guides, and
 [release notes](https://github.com/microclaw/microclaw/releases).

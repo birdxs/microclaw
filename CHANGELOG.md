@@ -6,6 +6,479 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
 
 ## Unreleased
 
+## 0.27.0 - 2026-11-07
+
+MicroClaw Code becomes a first-class agent in Zed (`mccode acp`), and the
+website and docs now recommend Zed as the main way to use it, with the
+terminal interface as the alternative.
+
+### Added
+
+- MicroClaw Code in Zed (`mccode acp`) now speaks ACP protocol v1 with schema
+  1.15: mode and model selectors (session config options), slash commands
+  (`/review`, `/compact`, `/undo`, `/cost`, `/context`, `/help` and custom
+  commands), the context and cost indicator, real file diffs with old and new
+  text, absolute paths so Zed can follow the agent, project checks as their
+  own tool cards, thread titles and history (`session/list`, resume, close),
+  notices and compaction updates, and a sign-in prompt that runs
+  `mccode setup` in a terminal when no model is configured.
+- `scripts/acp_registry_entry.py` writes the ACP Registry entry for a release
+  (`packaging/acp-registry/`).
+
+### Fixed
+
+- `mccode acp` and `mccode mcp-server` use model profiles from
+  `settings.yaml`; before, they required a configuration file and stopped at
+  startup without one. They also apply `permissions.default_mode`,
+  `disabled_modes` and the project's compaction settings.
+- `mccode config show` and `config get` no longer print API keys; they show
+  `sk-…abcd`.
+- `mccode acp` lists every project's sessions when `session/list` has no
+  `cwd`, so Zed's "Import Threads" finds them; before, it returned none.
+- Edit diffs in Zed no longer come out empty when the edit had already been
+  written by the time its start event was handled: the text before the edit
+  is now rebuilt from the edit's own diff.
+- A prompt that is only an attached file (Zed's "+" menu) names the thread
+  after the file instead of its absolute path.
+- `/config` and `/config get` in the terminal UI mask API keys like
+  `mccode config show` does; before, they printed them in full.
+- Docs: `mccode export` takes `--session` before the subcommand, `--trust`
+  saves the trust decision, the sandbox also hides `~/.mccode`,
+  `MCCODE_LOCAL_SANDBOX` accepts `landlock` or `none`, "always allow this
+  command" rules live in `~/.mccode/allow-rules.json`, chat notifications
+  need their event in `notify.events`, and admonitions on the website render
+  again (Docusaurus v4 syntax).
+
+### Changed
+
+- Engine setup for every Code front end lives in
+  `microclaw_code_core::launch`.
+- `docs/schema/code-settings.v1.json` is written with sorted keys, so it is
+  the same whichever crates share the build.
+- The website, docs and READMEs recommend Zed as the main way to use
+  MicroClaw Code (Agent Panel through `mccode acp`), with the terminal
+  interface as the alternative; the editors page is now "Use with Zed" and
+  comes first in the Code docs.
+- The Code docs, READMEs and the website's Code card now help you get Zed
+  first: a download link, the Homebrew, install-script and winget commands
+  with system requirements, the "Add Custom Agent" route in Zed's agent
+  settings, and a note that the Zed integration needs `mccode` 0.27.0 or later.
+
+## 0.26.0 - 2026-11-06
+
+MicroClaw Code becomes a fully separate product from the MicroClaw Server.
+After upgrading, run `mccode setup` (or add a model profile to
+`~/.mccode/settings.yaml`); an old `~/.microclaw/code` is not read.
+
+### Changed
+
+- **MicroClaw Code is fully separate from the MicroClaw Server.** Its home
+  moves from `~/.microclaw/code` to `~/.mccode` (nothing is migrated: move the
+  old directory by hand to keep settings and sessions). Code no longer
+  borrows model credentials from `MICROCLAW_CONFIG` or
+  `~/.microclaw/microclaw.config.yaml`: it uses `--config`, `MCCODE_CONFIG`,
+  `~/.mccode/config.yaml` or a settings profile. Its variables are
+  `MCCODE_HOME`, `MCCODE_CONFIG`, `MCCODE_SANDBOX`, `MCCODE_MANAGED`,
+  `MCCODE_LOCAL_SANDBOX`, `MCCODE_PATH_ALLOWLIST` and `MCCODE_REPO` (the old
+  `MICROCLAW_CODE_*` names are no longer read), and Server variables such as
+  `MICROCLAW_CONFIG`, `MICROCLAW_SKILLS_DIR` and `MICROCLAW_LOCAL_SANDBOX`
+  no longer affect it. Managed settings move to `/etc/mccode/managed.yaml`
+  (macOS `/Library/Application Support/mccode/managed.yaml`, Windows
+  `%ProgramData%\mccode\managed.yaml`). The OS sandbox hides `~/.mccode`
+  from shell commands, like `~/.microclaw`.
+- Documentation and the `mccode config init` template keep role models on the
+  session's profile, and say that `model.roles.subagent` is not used yet.
+
+## 0.25.0 - 2026-11-06
+
+The MicroClaw Code interaction and configuration release. The planned 0.24
+(TUI), 0.25 (settings and permissions) and 0.26 (innovations) ship together;
+see `docs/roadmap/mccode-ux-config-plan-2026-11-cn.md`.
+
+### Added
+
+- **TUI look**: theme tokens with truecolor, 256- and 16-colour fallback;
+  11 built-in themes, user YAML themes and OpenCode theme files; Markdown
+  replies with syntax highlighting; diffs with line numbers, word-level
+  highlights and a side-by-side layout on wide terminals; consecutive reads
+  and searches grouped into one "Explored" row; a side panel for the plan,
+  checks, changed files and running sub-agents; a per-item render cache; an
+  inline mode that uses the terminal's own scrollback (`tui.screen: inline`,
+  falling back to full screen when the terminal does not report the cursor).
+- **TUI interaction**: Enter queues a message while the agent works and
+  Ctrl+S steers the running turn; fuzzy `/` and `@` pop-ups and a Ctrl+P
+  palette; per-project prompt history with Ctrl+R search; Ctrl+G edits in
+  `$EDITOR`; `!` runs a shell command yourself; large pastes become a chip;
+  Ctrl+V attaches a clipboard image; Ctrl+T opens the transcript with search;
+  Esc Esc rewinds the files to an earlier turn; model, theme (live preview)
+  and session pickers; mouse scrolling and click-to-expand; desktop
+  notifications (OSC 9/777) when the terminal is unfocused; rebindable keys
+  (`tui.keymap`, `/keys`).
+- **Per-turn receipts** (files, checks, sandbox and network use, tokens, cost
+  when the price is known, checkpoint), **hunk-level review** on F2 (revert a
+  hunk, or turn comments into a prompt), **`/goal`** (keep going until a
+  condition holds and the checks pass), **`/btw`** (a side question in a copy
+  of the session) and **`/configure`** (describe a settings change; the model
+  proposes it and you confirm).
+- **Layered settings** for MicroClaw Code: user, project, local and managed
+  YAML layers with a JSON schema (`docs/schema/code-settings.v1.json`) and
+  per-key provenance; `mccode config show|get|set|unset|paths|doctor|init|schema|migrate|edit`;
+  `mccode import claude|codex|opencode`; provider profiles that can replace
+  the configuration file; per-role models (`plan`, `review`, `summary`).
+- **Permission rules** (`allow` / `ask` / `deny` for `bash`, `read`, `edit`,
+  `net`, `mcp`, `agent`, `tool`; Claude Code spellings accepted) and **hooks**
+  compatible with the Claude Code protocol (ten events; exit code 2 blocks;
+  `permissionDecision`, `updatedInput`, `additionalContext`). Both are
+  enforced through a new engine `ToolGate` (SDK `MicroClawBuilder::tool_gate`),
+  so sub-agents go through them too. ACP and MCP-server modes load the same
+  settings.
+- **Approvals and notifications in chat**: with a paired Server, MicroClaw
+  Code sends approval cards (buttons on Telegram, Discord and Slack; numbered
+  options on Feishu) and "done" notifications while you are away
+  (`notify.chat`); Server endpoints `/api/code/notify` and
+  `/api/code/approvals`.
+- SDK: `MicroClawBuilder::summary_model`; the `ToolGate` types are re-exported.
+
+### Fixed
+
+Found by testing this release with DeepSeek (`deepseek-flash`,
+`deepseek-v4-pro`):
+
+- The shell tool ran commands in the login shell (`$SHELL`); zsh aborts on an
+  unmatched glob such as `grep --include=*.rs`. Commands now run in bash when
+  it is installed (Server and Code).
+- `bash_kill` stopped only the shell, so a child (a dev server under
+  `npm run dev`) kept running and the process stayed "running". Background
+  commands now run in their own process group and are stopped as a group.
+- Role models sent `profile/model` to the provider as the model name; an
+  `ask` rule could be answered by auto mode; `-p 1` after a pause looped when
+  a prompt hook added context to the answer.
+
+### Changed
+
+- Writing `.microclaw/settings.local.yaml` adds it to the repository's
+  `.git/info/exclude`.
+- `scripts/generate_docs_artifacts.mjs` leaves `#[serde(skip)]` config fields
+  out of the generated defaults.
+
+### Security
+
+- vodozemac 0.11.2 (Matrix end-to-end encryption), which restores secret
+  zeroization (RUSTSEC-2026-0445, published on release day).
+
+### Known gaps
+
+Ctrl+B does not move a running command to the background (it toggles the
+side panel); Esc Esc rewinds files but not the conversation; there is no
+sub-agent role model; model presets carry no prices; `read(...)` rules do not
+cover shell commands and `net(...)` rules cover `web_fetch` only.
+
+## 0.23.1 - 2026-11-05
+
+Fixes found by running MicroClaw Code against real models (DeepSeek
+`deepseek-flash` and `deepseek-v4-pro`) on the eval cases and by hand.
+
+### Fixed
+
+- **Approvals resumed later were not understood**: answering a paused
+  approval with `1`/`2` or `3` in a later turn (`mccode --session <id> -p 1`,
+  the MCP `run` tool, and the Telegram / Discord / Slack / web option cards)
+  reached the model as a bare digit, which some models did not read as an
+  approval. The reply is now rewritten into an explicit instruction to retry
+  (or not run) the paused call.
+- **Compaction never ran with small context windows**: the verbatim tail kept
+  by a Code compaction (24k tokens) did not shrink with the target, so a
+  session on a small window (a local model, an eval case) could not be
+  compacted at all and ran into a context overflow. The tail is now capped at
+  half of the compaction target.
+- **DeepSeek V4 windows**: `deepseek-v4-pro` and `deepseek-flash`
+  (`deepseek-v4-flash`) are counted as 1M-token models instead of 128k.
+- **Language-server diagnostics**:
+  - pyright never published diagnostics because MicroClaw Code did not send
+    `workspace/didChangeConfiguration`;
+  - a server on `PATH` that cannot start (rustup's `rust-analyzer` proxy
+    without the component) was shown as a passing check; it is now reported
+    once with an install hint and skipped;
+  - a server that sends nothing in time is reported as not checked;
+  - when diagnostics were the only check, a fix round that made them pass
+    still ended `-p` with exit code 1.
+- **`@image` mentions followed by punctuation** (`@shot.png?`, `@shot.png。`)
+  were not attached.
+- **`mccode export`** failed without a terminal ("the interactive interface
+  needs a terminal").
+- **`--worktree` summary** suggested `git merge` while the changes were still
+  uncommitted in the worktree; it now says to commit them first.
+- **Repositories without a `.gitignore`**: `review` lists at most 100
+  untracked files (the rest counted per directory), and the per-turn change
+  fingerprint no longer reads every large untracked file.
+
+### Changed
+
+- `mccode eval`: `min_compactions` in `case.yaml` fails a case that did not
+  compact; the long-session cases use windows above the fixed prompt size so
+  they really compact, and the compaction count no longer races the run.
+
+### Security
+
+- hyper 1.12.0, which drops the unmaintained `pin-utils`
+  (RUSTSEC-2026-0441, published on release day).
+
+## 0.23.0 - 2026-11-05
+
+### Added
+
+- **Images**:
+  - `@path/to/image.png` in a MicroClaw Code prompt attaches the image
+    (PNG, JPEG, GIF, WebP, up to 5 MB); Zed and other ACP clients can paste
+    images (image prompt capability);
+  - SDK: run metadata `image` (`IMAGE_METADATA`) and
+    `HeadlessRunRequest::image`.
+- **Worktree tasks**: `mccode --worktree [name]` runs a session in a new git
+  worktree on branch `mccode/<name>` and prints how to review, merge or
+  remove it; `mccode worktree list|remove`.
+- **Pull request review**: `mccode review --pr N [focus] [--post]` reviews a
+  PR's diff (`gh pr diff` or `origin` `refs/pull/N/head`) and can post the
+  findings with `gh pr comment`.
+- **Export**: `/export [file]` and `mccode export [--out file]` write a session
+  as Markdown.
+- **Token budget**: `--max-session-tokens` / `max_session_tokens` stop a
+  session before the next request once the budget is used.
+- **Anthropic context editing** (`anthropic_context_editing`, beta):
+  server-side clearing of old tool results (`clear_tool_uses_20250919`) on
+  top of local compaction.
+
+### Changed
+
+- MicroClaw Code states the sandbox situation per platform. On Windows there
+  is no OS sandbox: commands ask first in `ask` mode, and `auto` mode without
+  a sandbox shows a warning.
+
+
+- **Model-managed context**:
+  - with `context_budget_hint` (on in coding workspaces), the model sees how
+    full its context is on every request; the note rides on the newest
+    message, so the prompt cache is unaffected;
+  - experimental `context_note` / `rewind_context` tools (`context_tools`,
+    `mccode --context-tools`): the model checkpoints its own context and
+    rewinds it, with a note to itself, dropping failed attempts.
+- **`explore`**: a read-only helper with its own context that answers wide
+  questions and returns a short report. Several calls run in parallel.
+  Project agents in `.microclaw/agents/<name>.md` (front matter
+  `description`, `model`) are offered to it in trusted projects
+  (`explore_tool`, `project_agents_dir`).
+- **Handoff**: SDK `MicroClaw::handoff_session` and `mccode /handoff <task>`
+  start a new session from a summary focused on the next task.
+- MicroClaw Code:
+  - **project memory**: `.microclaw/memory.md`, loaded in trusted projects
+    and kept up to date by the agent with the file tools;
+  - **custom slash commands** from `.microclaw/commands/*.md` and
+    `~/.microclaw/code/commands/*.md`, with `$ARGUMENTS` (also in `-p`);
+  - **language-server diagnostics** (rust-analyzer,
+    typescript-language-server, pyright, gopls) after edits, handed back like
+    a failed check (`lsp: false` disables them);
+  - **project hooks** `after_edit` / `after_turn`.
+
+
+- **Token-aware context management** (all products). Each request is
+  measured against the model's context window (known models are recognized by
+  name; `model_context_window` / `model_context_windows` override it).
+  Compaction starts at `context_pressure_compact_pct` (now 80, at most 90) of
+  the usable window and runs in stages:
+  - first, older tool outputs are cleared without a model call
+    (`prune_protect_tokens`, `prune_minimum_tokens`), and a file read again
+    later replaces the earlier read;
+  - then older history becomes a structured, incremental summary (goal and
+    constraints, decisions, files and state, errors and fixes, plan,
+    verification, next step) that keeps the user's own earlier messages
+    verbatim and lists the files changed;
+  - long histories are summarized in chunks instead of being cut at 20,000
+    characters.
+- `compact_instructions`, `auto_compact` and `compact_keep_recent_tokens`
+  settings. `max_session_messages: 0` compacts by tokens only.
+- `RuntimeEvent::ContextCompacted` (runtime event schema 7). The Web stream
+  publishes it as `context_compacted`.
+- SDK: `MicroClaw::context_usage`, `compact_session_with(…, focus)`,
+  `ContextUsage`, `SessionCompaction`, and the builder options
+  `compact_instructions` and `context_window`.
+- MicroClaw Code:
+  - `/context` (window, compaction point and token breakdown);
+  - `/compact <focus>`;
+  - a `ctx N%` indicator in the status bar;
+  - compaction notices in the TUI and in `-p` output;
+  - `compact_instructions` in `.microclaw/project.yaml`.
+- `mccode eval`:
+  - multi-turn cases (`followups`) and a `context_window` override;
+  - a `compactions` count per case;
+  - two long-session cases (`long-session-recall`, `long-session-steps`).
+
+### Changed
+
+- When the summarizer fails, compaction keeps a mechanical digest (earlier
+  summary, user requests, files changed, last commands) instead of dropping
+  the older history.
+- A turn stops compacting after two pressure compactions that cannot reduce
+  the conversation further.
+- The conversation is archived before mid-turn and overflow compactions too.
+- SDK workspaces (MicroClaw Code):
+  - compaction is by tokens, keeping about 24k tokens verbatim;
+  - tool results are inlined up to 60,000 characters (previously 4,000), so
+    whole source files reach the model and old outputs are pruned later
+    instead of being truncated up front.
+
+## 0.20.0 - 2026-11-04
+
+### Added
+
+- **MicroClaw Code** (`mccode`, `apps/microclaw-code`, Preview): a terminal
+  coding agent and one of the three products, next to the Server and the SDK.
+  It reaches the Agent Engine only through `microclaw-sdk`, and CI forbids a
+  direct engine dependency. It has:
+  - a full-screen TUI: streamed replies, tool calls, coloured diffs, plan
+    checklists, and dialogs for approvals, project trust and executing a
+    plan; `@file` / `/command` completion, steering while the agent works,
+    and Shift+Tab mode switching;
+  - `-p` one-shot runs with `--json` JSON Lines output and exit codes
+    0 / 1 / 2 (2 = approval pending; resume with `--session <id> -p 1|3`);
+  - `plan` / `ask` / `auto` permission modes, where auto still asks for
+    destructive shell commands;
+  - automatic verification with the project's checks (Rust, Node, Python,
+    Go, Make) whenever a turn changed the git working tree, including
+    through shell commands, with failures handed back for a bounded number
+    of fix rounds;
+  - `.microclaw/project.yaml`, honoured only after the user trusts that
+    exact file content;
+  - its own home, `~/.microclaw/code`, holding config, engine data,
+    sessions and trust decisions, separate from a Server's `~/.microclaw`;
+  - `setup`, `doctor`, `check`, `init`, `info`, `sessions` and `trust`
+    subcommands; `microclaw code …` forwards to `mccode`.
+
+  - in-run approvals: the TUI answers an approval inside the running turn
+    (the engine waits) instead of starting a new run with "1/2/3";
+  - per-project command allow rules ("always allow `cargo test` in this
+    project"), limited to single simple commands, via the approval dialog,
+    `/allow` and `mccode allow`;
+  - resuming a session (`-c`, `--session`) shows its earlier messages;
+  - `/undo` and `/rewind` (workspace checkpoints taken at every turn),
+    `/review` and `mccode review` (read-only review of the uncommitted
+    changes), `/model`, `/cost`, `/compact` and `/fork`;
+  - trusted projects load `AGENTS.md` (or `CLAUDE.md` / `AGENT.md`) into the
+    agent's instructions;
+  - shell commands run in the OS sandbox by default (bubblewrap / Seatbelt):
+    writes are limited to the repository, temp and tool caches, and
+    credential directories are hidden. Use `--sandbox off` and
+    `--no-network`; `mccode doctor` and `/status` show the state. With
+    network off, ask mode runs sandboxed commands without asking;
+    `--review-commands` lets a model flag dangerous commands (asked even in
+    auto mode);
+  - `mccode acp` (Agent Client Protocol for editors such as Zed, with
+    permission requests, modes and session loading) and `mccode mcp-server`
+    (tools `run` and `review`);
+  - `mccode remote pair|status|forget` and `mccode -p … --remote`: hand a task
+    to a paired MicroClaw Server and stream the result;
+  - `mccode eval` (cases with a snapshot, a prompt and a check) and
+    `mccode eval replay` (cases from bug-fix commits);
+  - releases ship `mccode` as its own archive (`mccode-<version>-<target>`)
+    with its own Homebrew formula (`brew install microclaw/tap/mccode`;
+    `microclaw` installs only the Server), and `mccode update` installs the
+    latest release after
+    checking `SHA256SUMS.txt`.
+
+  The UI-independent core (project discovery, trust, verification, session
+  index, turn driver) is `crates/microclaw-code-core`. Proposal:
+  `docs/roadmap/microclaw-code-proposal-cn.md`.
+- In-run approval suspension in the Agent Engine: an embedding caller that
+  sets the `interactive_approvals` run metadata (SDK: `INTERACTIVE_APPROVALS`)
+  gets `ApprovalRequired` with a live `approval_id` and answers it with
+  `RuntimeControl::ResolveApproval` / `RunController::resolve_approval_confirmed`
+  (`1`/`approve`, `2`/`always`, `3`/`deny`); the same run then retries the
+  tool, records the standing grant, or returns a denied tool result to the
+  model. The headless executor now reports `approvals: true`. Channels and
+  callers without the opt-in keep the text approval path. Decisions are
+  audited (`in_run_decision`).
+- `microclaw-sdk` (`full`) adds `MicroClaw::session_messages(session, limit)`
+  for showing a session's history, plus per-session `checkpoint` /
+  `checkpoints` / `restore_checkpoint`, `session_usage`, `session_model` /
+  `set_session_model`, `compact_session` and `fork_session`.
+- `approval_channels` (default `[web, code]`) and
+  `read_only_subagent_channels` (default `[code]`) replace hard-coded channel
+  names in the approval gate and the sub-agent restriction.
+- `run_agent_turn(state, AgentTurn)` is the single entry point of the agent
+  loop; the `process_with_agent*` functions are shorthands for it.
+- `bash_input`: write to a background process's stdin (REPLs, debuggers,
+  prompts) and read what it answers.
+- In-run approvals accept `defer`, which ends the run with the text approval
+  prompt (non-interactive callers).
+- Landlock fallback for `sandbox.backend: local` on Linux without
+  bubblewrap.
+- `sandbox.backend: local`: the operating system's sandbox (bubblewrap on
+  Linux, Seatbelt on macOS) as a container-free alternative to
+  Docker/Podman. It allows writes to the working directory, temp, tool caches
+  and `sandbox.writable_roots`, hides credential directories, and unshares
+  the network when `no_network` is set. Unlike container backends it also
+  confines `run_in_background` processes. `microclaw doctor` checks it. SDK:
+  `MicroClawBuilder::shell_sandbox(ShellSandbox::…)` and `local_sandbox()`.
+- `apply_patch` engine tool: add, delete, move and edit several files in one
+  atomic call (`*** Begin Patch` format); every operation is checked,
+  including the stale-read guard, before anything is written. It is a
+  workspace tool (Medium risk), and each changed file streams a `FileDiff`
+  event (new `file_diffs` result metadata for multi-file diffs).
+- `microclaw-sdk` (`full`) exposes `model_providers()` and
+  `validate_config_file()`.
+- `bash` gains `run_in_background`, with new `bash_output` (incremental,
+  filterable output) and `bash_kill` tools. Processes are scoped to the
+  session and owned by the tool registry, which kills them when it is
+  dropped. They are refused while the sandbox is on.
+- `edit_file` accepts `edits[]` (several replacements applied
+  all-or-nothing) and `replace_all`.
+- `ToolPolicy::WorkspaceWrite` now has a meaning: the Agent Profile is
+  offered workspace tools only, and calls to anything else are refused.
+- ACP (`microclaw acp`) streams tool calls with kind, status and location,
+  plus file diffs and plan updates. It also shows replies that only arrive
+  as the final response, such as approval prompts.
+
+### Changed
+
+- `glob` and `grep` respect `.gitignore` / `.ignore` files, also outside a
+  git checkout. `include_ignored: true` restores the old traversal, and
+  `glob` falls back to a literal match when nothing visible matches.
+- `edit_file` and `write_file` refuse to overwrite a file that changed on
+  disk after the agent last read or wrote it (`stale_read`).
+- In a direct workspace (`working_dir_isolation: direct`), `bash` runs in
+  the workspace root instead of its `tmp/` subdirectory.
+- The high-risk approval gate and the read-only sub-agent restriction apply
+  to the `code` caller channel (`HeadlessRunRequest::code`,
+  `{cancel,steer}_code_session`, `CODE_CHANNEL`).
+
+## 0.11.1 - 2026-10-25
+
+### Security
+
+- `tool_policy.allow_tools` is now a real allowlist. Before, the global
+  list was only an *exemption* from `deny_tools` / `max_risk`, so a config
+  such as `mode: block, allow_tools: [read_file]` with no deny list
+  restricted nothing, and the catalog sent to the model was never filtered
+  by the policy, so the agent kept being offered tools the operator believed
+  were off. Reported privately by nilo (nilo85). Now:
+  - a non-empty global `allow_tools` blocks (or warns about, under
+    `mode: warn`) every tool not listed; an empty list keeps the old
+    "no allowlist" meaning;
+  - `deny_tools` wins over `allow_tools`, and `max_risk` applies to
+    allow-listed tools too, so each rule only ever removes tools;
+  - global `allow_tools` / `deny_tools` accept `*` and trailing wildcards
+    (`mcp_*`), as grant lists already did; previously a wildcard in a
+    global list silently matched nothing;
+  - the tool catalog sent to the model (main loop and sub-agent loop) is
+    narrowed to what the policy lets the caller run
+    (`ToolRegistry::definitions_for`); the choke point in
+    `execute_with_auth` still enforces the policy on every call;
+  - `microclaw doctor` gains a `security.tool_policy` check and
+    `microclaw config check` warns when `tool_policy.mode` is on but
+    `allow_tools`, `deny_tools` and `max_risk` are all empty.
+
+  Operators who relied on the old exemption semantics (listing a tool in
+  `allow_tools` to lift a `deny_tools` or `max_risk` rule for it) must
+  remove it from `deny_tools` or raise `max_risk` instead.
+
 ### Removed
 
 - Dependabot version-update configuration (`.github/dependabot.yml`). The
@@ -77,17 +550,12 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
 
 ### Added
 
-- Work ↔ Server pairing (roadmap Stage 4, first slice). The Web console's
+- Server device pairing. The Web console's
   Access tab mints single-use pairing codes; `POST /api/pairing/claim` trades
   a code for a hashed, revocable device token (`operator.read` +
   `operator.write`, actor `device:<id>`), listed and revoked under
   `/api/pairing/devices`, with `GET /api/pairing/whoami` for clients to verify
   their identity. `POST /api/runs/:run_id/cancel` cancels one run over HTTP.
-- MicroClaw Work: Settings → Server pairs with a Server, and an explicit
-  Local / Server execution target in the composer routes tasks either to the
-  embedded engine or to the paired Server with live progress, cancellation
-  and approvals. `microclaw-work-headless server "<task>"` runs one task
-  against the paired Server.
 
 ### Changed
 
@@ -160,7 +628,7 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
 - Dependency updates (cargo patch/minor groups, web dev dependencies).
   Dependabot now holds `@assistant-ui/react` below 0.15 and
   `@assistant-ui/react-markdown` below 0.14.8, which `@assistant-ui/react-ui`
-  cannot use yet, and leaves the Zed git crates to move with gpui-component.
+  cannot use yet.
 - Security Audit ignores RUSTSEC-2026-0318 and RUSTSEC-2026-0319: both come
   from matrix-sdk 0.16 behind the non-default `channel-matrix` feature, and the
   affected code path is not reachable. They are removed with the matrix-sdk
@@ -208,17 +676,14 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
   24-based major versions.
 - Updated the public Rust SDK install examples and release guide to the stable
   `0.6.1` release.
-- Allowed the Server Homebrew formula to advance independently when a signed
-  and notarized Work DMG is not available, while preserving the existing Work
-  cask.
 
 ### Fixed
 
-- Restricted GitHub Release aggregation to distributable Server, Work, and
+- Restricted GitHub Release aggregation to distributable Server, and
   reliability artifacts so Docker Buildx's internal `.dockerbuild` records
   cannot break the final upload step.
 - Added a strict release manifest check that rejects missing or unexpected
-  Server, Work, and reliability assets before checksums or publication.
+  Server and reliability assets before checksums or publication.
 - Corrected the documentation home page release badge and link, which still
   referenced v0.5.5 after the v0.6.0 release.
 - Added a release-version guard for public SDK snippets and stable-version
@@ -228,15 +693,11 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
 
 ### Added
 
-- Added a CI release invariant that keeps Server, Work, Work Headless, the
-  internal Work crates, Core, Engine, SDK, and web package metadata on one
+- Added a CI release invariant that keeps Server, Core, Engine, SDK, and web package metadata on one
   product version.
 - Extended the release asset CI guard to accommodate cold Docker and stability
   builds without timing out a healthy tagged release.
-- Added native Work management for governed local, GitHub, and ClawHub Skills,
-  including source/version visibility, enablement, compatibility diagnostics,
-  background import, and recoverable removal.
-- Added durable, observable, and cancellable Main Agent delegation in Work and
+- Added durable, observable, and cancellable Main Agent delegation with
   stable SDK projections for delegated tasks.
 
 ### Changed
@@ -245,7 +706,7 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
 - Formalized the single-writer Workspace model: Subagents can perform bounded
   parallel work while the Main Agent retains approvals, mutation ordering,
   cancellation, and the final response.
-- Kept Server and Work on one SDK and Agent Engine execution path while
+- Kept Server on one SDK and Agent Engine execution path while
   preserving the SDK's `minimal`, `standard`, and `full` dependency tiers.
 
 ## Rust SDK 0.5.1 - 2026-09-04
@@ -257,8 +718,6 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
 
 ### Changed
 
-- Work now shows each installed Skill's source and declared version alongside
-  its availability and enablement state.
 - Removed the redundant cold `cargo build --release` job from ordinary CI;
   release-profile builds remain part of the artifact release workflow.
 - Updated the three public Rust crates together to 0.5.1 without changing the
@@ -276,7 +735,7 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
 
 ### Changed
 
-- Work and SDK Skill imports now share one Engine service with staged local
+- SDK Skill imports now share one Engine service with staged local
   copies, symlink rejection, injection scanning, and path-safe Skill names.
 
 ## 0.4.0 - 2026-09-04
@@ -294,8 +753,8 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
   Protocol-only SDK consumers no longer compile Reqwest, SQLite, Tokio, Typst,
   OpenTelemetry, or the Agent Engine.
 - Moved the Typst/PDF renderer behind the Engine `document-tools` feature.
-  `standard` SDK hosts avoid that dependency graph, while `full`, Server, and
-  Work retain document generation.
+  `standard` SDK hosts avoid that dependency graph, while `full` and Server
+  retain document generation.
 - SDK errors no longer expose `RuntimeBuildError` as a public enum payload.
 
 ## 0.3.0 - 2026-09-04
@@ -306,7 +765,7 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
   and Worker implementations into `microclaw-engine`, removing eight duplicate
   implementation crates from the workspace.
 - Replaced the public `microclaw_engine::internal` namespace with explicit
-  Engine integration modules used by Server and Work.
+  Engine integration modules used by Server.
 - Made SDK presets real dependency tiers: `minimal` is protocol-only,
   `standard` adds the embeddable runtime, and `full` adds configured Engine and
   Skill discovery.
@@ -355,7 +814,7 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
   migration-only workspace crates are marked non-publishable.
 
 - **SDK-first project documentation.** The README and public documentation now
-  present Server, Work, and the Rust SDK as three explicit entry points. The
+  present Server and the Rust SDK as three explicit entry points. The
   website gives each path a separate, color-coded quickstart card instead of a
   mixed installer, with reduced-motion-safe entrance and interaction animation,
   and gives the SDK first-class navigation plus task-focused
@@ -376,322 +835,33 @@ The format is loosely based on Keep a Changelog. Dates use UTC.
   runs and 4,096 events per run by default, expose configurable replay limits,
   and return an explicit retryable error when requested history has expired.
 
-- **Faster non-release CI.** CI and Extended CI now cancel superseded runs on
-  the same branch. The final Rust release build reuses the already-required Web
-  and docs jobs instead of rebuilding them, and Extended CI stops producing a
-  disposable Work DMG on every push; signed bundles remain gated by the release
-  workflow.
-  Security and coverage tools are downloaded as checksum-verified release
-  binaries instead of being recompiled from source on every run.
 - **Removed redundant nightly build.** The scheduled Nightly Stability workflow
   duplicated the required stability-smoke job and a metrics test already run by
   the main test suite, so it no longer consumes a daily runner or creates noisy
   failure issues.
 
-- **Shared Work and headless execution API.** Headless CLI and native Work task
-  execution now enter the existing Agent Engine through the same embeddable
-  Runtime contract while preserving session persistence, cancellation,
-  steering, and versioned events.
-- **Work dogfoods the stable SDK.** Native Work and its headless acceptance
-  runner now create foreground Agents through `MicroClawBuilder` instead of
-  assembling `HeadlessRuntime` themselves. CI rejects a regression back to the
-  root Server package or around the SDK execution boundary.
 - **One execution lifecycle for every product surface.** Server channels, Web,
-  ACP, Scheduler, headless, and Work now enter Agent execution through the same
+  ACP, Scheduler, and headless now enter Agent execution through the same
   `RunRequest`, `RunHandle`, and `RunResult` path. Runtime controls support
   explicit acceptance or rejection instead of reporting only queue delivery.
 - **Effective embedded Agent profiles.** SDK Agent profiles now apply their
   custom system prompt, explicit Skill selection, and read-only tool policy to
-  the real shared Agent Engine. Work consumes the full SDK facade instead of
-  declaring a direct dependency on the root product package.
+  the real shared Agent Engine.
 - **Physical Agent Engine library boundary.** The concrete provider-neutral
   Agent loop and its default runtime services now compile in
   `microclaw-engine`. Server re-exports that shared implementation, while SDK
-  full and Work depend on the Engine crate without pulling in the root Server
+  full depends on the Engine crate without pulling in the root Server
   product package, Web console, or concrete channel adapters.
-
-## 0.5.5 - 2026-09-02
-
-### Added
-
-- **Work Skills management.** Native Work Settings now lists skills discovered
-  by the shared runtime, explains unavailable skills, and lets users enable or
-  disable them without editing configuration files. One import field installs
-  or updates a local Skill tree, GitHub Skill reference, or ClawHub slug while
-  reusing runtime compatibility, security, and lockfile verification.
-- **Durable Work Subagent controls.** Work now reads Subagent state from SQLite,
-  continues refreshing workers after the Main Agent turn finishes, and exposes
-  cancellation with progress, result, and error details in the inspector.
-
-### Changed
-
-- **Focused Work agent roadmap.** The canonical plan now defines one visible
-  Main Agent, bounded and observable Subagents, Skills as the extension model,
-  and a single-writer Workspace rule. Named agent teams and a free-form
-  multi-agent canvas remain explicitly out of scope.
-- **Single-writer Work execution.** Work Subagents are enforced read-only at
-  the shared tool choke point, leaving Workspace mutation and approval with the
-  Main Agent. Accepted background runs execute on a process-lifetime Tokio
-  runtime instead of being aborted when a foreground Work turn exits.
-
-## 0.5.4 - 2026-08-27
-
-### Changed
-
-- **Workspace-aware native Work conversations.** The composer accepts files
-  through the macOS picker or native drag and drop, persists only relative
-  Workspace paths, rejects files outside the active folder, and carries those
-  references into the shared Agent Engine request. The sidebar and Workspace
-  Settings now show project identity, Git branch context, and the explicit
-  current-folder access boundary.
-
-- **Truly lightweight Work builds.** Server builds continue to embed the React
-  operator console by default, while `microclaw-work` now disables that asset
-  feature at its runtime dependency boundary. Work keeps the shared Agent
-  Engine, providers, tools, policy, memory, and checkpoints without carrying
-  the Server Web distribution.
-- **Local-first Work product surface.** Native Settings now shows the packaged
-  Work version, links to signed release updates, and can open the active
-  Workspace. Completed and failed tasks produce native in-app and operating
-  system notifications so background work is visible. The public site has a
-  dedicated Work guide and one canonical Server + Work delivery plan.
-
-## 0.5.3 - 2026-08-27
-
-### Added
-
-- **Portable MicroClaw Work previews.** Tag releases now build, launch-smoke,
-  checksum, and publish Work archives for Linux x86_64, Linux arm64, and
-  Windows x86_64 alongside the signed and notarized macOS DMGs. macOS remains
-  the supported desktop release; Linux and Windows archives are previews while
-  platform acceptance and installer work continue.
-
-### Changed
-
-- **Server + Work architecture documentation.** The README and public website
-  now distinguish the fully cross-platform Server from the shared-core native
-  Work application, including current platform availability and installation.
-- **Consistent MicroClaw Work identity.** The native sidebar, Settings header,
-  and empty-conversation state now use the website's MicroClaw artwork instead
-  of the temporary `μ` badge. The macOS bundle uses a dedicated rounded version
-  of the same artwork so the system no longer adds a generic gray enclosure.
-
-## 0.5.2 - 2026-08-26
-
-### Changed
-
-- **Refined MicroClaw Work desktop experience.** Work now uses a compact,
-  responsive navigation rail, centered conversation layout, lighter message
-  treatment, and a cleaner composer that adapts to 900px-wide macOS windows.
-- **Desktop-style Work Settings.** General, Appearance, Models, Agent,
-  Workspace, and Diagnostics now have dedicated settings sections with
-  consistent typography, spacing, controls, light and dark themes, and direct
-  access to model, SOUL, context, and local readiness configuration.
 
 ## 0.5.1 - 2026-08-26
 
 ### Fixed
 
-- **Codex tool calls and native Work project roots.** The Codex Responses SSE
-  parser now recovers streamed function calls whether event names are carried
-  in JSON or standard `event:` lines. Work uses an explicit direct-workspace
-  mode so tools, project context, checkpoints, and completion verification run
-  at the folder selected by the user without changing Server's configured
-  shared/per-chat isolation. Long conversation titles and the Details panel now
-  shrink within the window, and Accept/Revert actions remain visible above the
-  diff.
 - **Codex streamed final-text recovery.** The OpenAI Codex Responses parser now
   retains `response.output_text.delta`/`done` text when the terminal
   `response.done` payload omits visible output. This prevents a successfully
   authenticated ChatGPT-backed Codex run from falling through to the Agent
   Engine's empty-reply retry and completion fallback.
-
-### Added
-
-- **Conversation search for MicroClaw Work.** The native recent-conversation
-  rail now filters durable thread titles and Workspace paths without case
-  sensitivity and presents an explicit empty-result state.
-- **Stable and pinnable Work conversations.** The desktop rail now keeps
-  conversations in creation order regardless of opens, drafts, or new turns;
-  pinned conversations remain above unpinned history until explicitly unpinned
-  from the conversation's compact right-click menu.
-- **Named Work conversation controls.** Conversation rows now expose their
-  titles to macOS Accessibility instead of appearing as numbered anonymous
-  buttons, with a repeatable local accessibility-tree audit.
-- **Left-aligned Work navigation.** Conversation rows now use the accessible
-  GPUI button primitive directly so status dots, titles, and pinned state stay
-  left-aligned at every title length. The Workspace footer uses one clear
-  project action and an equal-width Settings, Reload, and Checks toolbar.
-- **Isolated Work acceptance data.** Development and native-input acceptance
-  runs can set `MICROCLAW_WORK_DATA_DIR` so automated sessions never touch the
-  user's normal desktop history or configuration. The isolated macOS pass now
-  covers IME marked text, numbered candidate selection, draft persistence, and
-  relaunch recovery.
-- **Responsive long Work sessions.** The desktop progressively renders older
-  messages, bounds persisted diff payloads, and limits native diff previews so
-  long conversations and generated files do not make every frame expensive. A
-  reproducible maximum-size save/load benchmark records the local performance
-  baseline.
-- **Current model presets in Work Settings.** Popular providers now have quick
-  selection, current recommended model IDs, and provider endpoints while the
-  editable Provider, Model ID, and Base URL fields continue to support the full
-  catalog and custom OpenAI-compatible services.
-- **Recoverable Work conversation storage.** A damaged desktop session or
-  index is preserved with a `.corrupt-*` suffix while Work rebuilds valid
-  history and opens a usable conversation with an explicit recovery notice.
-- **Agent identity settings for MicroClaw Work.** The native Settings page now
-  edits the active local `SOUL.md`, its file location, and the shared project
-  context directory alongside appearance and model configuration. Updates use
-  the shared Server configuration model, preserve YAML comments, and retain
-  channel-specific SOUL overrides.
-- **Homebrew Cask distribution for MicroClaw Work.** Stable releases now build,
-  sign, notarize, and publish architecture-specific macOS DMGs, then update the
-  `microclaw/tap` Cask automatically. Users can install and upgrade the native
-  desktop app with `brew install --cask microclaw-work`.
-- **Compact Work navigation.** The native desktop sidebar now uses a denser,
-  scrollable recent-chat list with left-aligned titles, compact status signals,
-  and a restrained active state. Workspace selection, model configuration,
-  reload, and diagnostics live in a divided utility footer instead of a large
-  stack of outlined buttons.
-- **Native Work appearance settings.** The desktop now follows the operating
-  system's light or dark appearance by default, updates when the system changes,
-  and offers persisted System, Light, and Dark choices on a compact application
-  Settings page alongside model configuration.
-- **macOS Work shortcuts.** Native menu actions and Command-N, Command-L,
-  Command-Comma, and Command-Shift-D now provide direct access to New Chat,
-  the composer, Model Settings, and Diagnostics.
-- **Enforced native Work tool approval.** Desktop runs now carry a dedicated
-  `work` caller context through the shared Agent Engine. High-risk tools pause
-  on the inline approval card, and **Approve once** resumes the same persisted
-  conversation without granting standing access. CLI headless runs retain
-  their existing non-interactive behavior.
-- **One-click Codex account onboarding.** Work detects an existing local Codex
-  login without reading its credential payload and offers **Use Codex Account**.
-  It reuses the non-secret model selected by the Codex client, clears
-  inapplicable API-key/base-URL fields, and immediately runs Save & Test. This
-  was verified against a real ChatGPT-backed Codex session instead of assuming
-  the generic provider default is account-compatible. A real shared-Agent-
-  Engine diagnostic completed with three Work events and the expected visible
-  final response.
-- **Auto-growing Work composer.** The primary chat and in-run guidance fields
-  now use GPUI Component's native multiline textarea. They grow with longer
-  prompts, submit with Return, preserve Shift-Return for new lines, and retain
-  explicit AccessKit names without adding a separate editor implementation.
-- **Native Work application lifecycle.** The macOS application now activates
-  itself, installs standard Edit menu actions, and handles Command-Q through a
-  real Quit action. Closing the last window keeps the app alive, and reopening
-  it from the Dock recreates the durable conversation window. Model onboarding
-  is reduced to **Save & Test**, followed by a clear **Start Chatting** action
-  after the provider responds successfully.
-- **Keyboard-first Work composer.** Pressing Return in the native chat composer
-  now invokes the same primary action as Send, while Return in the active-run
-  guidance field sends steering through the existing Work runtime boundary.
-  GPUI still owns composition handling before emitting the submit event. Initial
-  composer focus is deferred until the native window has mounted, making a new
-  macOS launch immediately ready for keyboard input.
-- **macOS-first Work release path.** MicroClaw Work now treats macOS daily-use
-  quality as the desktop milestone; Windows and Linux Work support is deferred
-  outside the current CI and release commitment. The DMG builder can submit Developer
-  ID-signed application and disk-image artifacts with a named `notarytool`
-  keychain profile, then staple and validate both artifacts for distribution.
-
-- **Explicit Work accessibility semantics.** Model fields and the chat composer
-  now expose stable accessible names; completed conversation messages are
-  paragraphs, streamed assistant output is a status region, and inline tool
-  approval is an alert. The composer receives focus at launch and regains it
-  after closing Model Settings or Diagnostics. This improves keyboard and
-  VoiceOver/AccessKit navigation without coupling the desktop loop to
-  platform-specific UI code.
-- **Dedicated desktop release profile.** `work-release` keeps optimized,
-  stripped binaries while dropping Server-oriented Thin LTO and enabling
-  parallel code generation. The macOS Work build and release gates use this
-  canonical profile without changing MicroClaw Server release characteristics.
-- **Branded macOS Work installer preview.** The native bundle now derives its
-  complete `.icns` set from the same blue MicroClaw logo used by the website.
-  New packaging and launch-smoke scripts create and verify a DMG, ad-hoc sign
-  development previews, or enable Hardened Runtime and trusted timestamps for
-  a supplied Developer ID identity. Extended CI now publishes the DMG preview
-  and proves the packaged application stays alive after launch.
-- **Agent Engine first-response proof.** Work Diagnostics can now run a fixed,
-  explicit end-to-end probe through provider streaming, the shared Agent
-  Engine, durable runtime assembly, versioned Work events, and visible final
-  completion. Results are bounded and secret-redacted.
-- **Refined native Work presentation.** The GPUI desktop now uses a quieter
-  layered sidebar, a distinct active-conversation card, contextual status
-  colors, polished chat bubbles and composer surfaces, starter prompts, and
-  structured diagnostic cards with compact state badges.
-- **Native Work diagnostics.** The desktop now exposes an offline diagnostics
-  report for model configuration, active-workspace writes, durable conversation
-  storage, and credential-file permissions, with an explicit redacted provider
-  connection probe beside the local checks.
-- **Direct-to-chat MicroClaw Work onboarding.** New desktop installations now
-  provision a private platform-local Work Home, surface model configuration in
-  the empty chat canvas, and allow the first conversation without forcing the
-  user through a project-folder picker. Missing external projects safely fall
-  back to Work Home.
-- **macOS Work release gate.** Extended CI compiles and tests the shared Work
-  session/runtime/recovery path on macOS, builds the native GPUI desktop and DMG,
-  launch-smokes the packaged app, and uploads a short-lived preview artifact.
-- **Chat-first MicroClaw Work home.** The GPUI desktop now opens into a
-  conversation workspace instead of a task dashboard: New Chat and durable
-  conversation history lead the sidebar, setup state is compact and secondary,
-  the empty thread has a dedicated welcome state, user messages align as chat,
-  and a larger persistent composer carries folder and model context. Plan,
-  process evidence, and change review live in a collapsible Details inspector
-  so ordinary conversation can use the full canvas.
-- **Conversation-first MicroClaw Work shell.** The native desktop now treats
-  each task as a durable conversation: user and assistant messages are stored
-  in the Work snapshot, streaming text is coalesced into an assistant draft,
-  and the composer stays at the bottom of the primary chat surface. Plans,
-  approvals, process evidence, and artifacts remain supporting work context.
-- **Continuous Work threads.** Submitted turns and unsent composer drafts now
-  have separate durable state. Sending clears the bottom composer, completed
-  tasks accept direct same-session follow-ups without deleting prior messages,
-  and approval choices appear inline in the conversation where execution
-  pauses instead of living in a separate empty inspector card.
-- **Native multi-file change review.** Work snapshot schema v13 persists the
-  selected changed file. The inspector now provides an explicit multi-file
-  list, addition/removal and truncation metadata, a bounded scrollable unified
-  diff with added/removed line highlighting, safe file opening, and the
-  existing accept/revert decision in one review surface.
-- **Provider connection diagnostics.** Model Settings now performs save and an
-  asynchronous connection test as one first-use action. The shared Work runtime
-  sends a minimal provider request with a 20-second bound, verifies
-  endpoint/auth/model/response handling, reports latency and a bounded response
-  preview, and redacts the configured credential from errors.
-- **Retryable recovered Work threads.** Interrupted, failed, and cancelled
-  runs now use a first-class Retry command that reuses the last submitted turn
-  even when the composer is empty. Retry preserves the conversation without a
-  duplicate user message and clears stale partial-run plans, drafts, activities,
-  diffs, approvals, and review state before starting again.
-- **Process-level Work recovery harness.** The no-GPUI executable can now abort
-  after persisting a partially streamed Running session, recover it in a second
-  process, and retry it in a third. An integration test proves stable session
-  identity, transcript preservation, Interrupted projection, and stale-run
-  cleanup across real operating-system process boundaries.
-
-- **MicroClaw Work post-task review.** Foreground Work runs emit a pre-task
-  checkpoint and completed file changes can be accepted, continued in the same
-  runtime session, or reverted through a native confirmation and background
-  shadow-git restore. Empty workspaces, later tracked files, and new unignored
-  files are restored correctly while ignored secrets and nested repositories
-  remain protected.
-- **Live native Work plans.** Successful shared `todo_write` calls now emit a
-  provider-neutral structured plan event. The GPUI desktop projects pending,
-  active, and completed steps durably and no longer invents a fixed four-step
-  plan before the Agent has planned the task.
-- **In-run Work steering.** The native composer switches to `Send Update` while
-  a foreground task is active. Guidance enters the existing Agent Engine
-  mid-turn queue, is acknowledged only when the active session accepts it, and
-  remains visible in the durable Work timeline.
-- **Structured native approvals.** Runtime Event v5 gives every approval choice
-  an explicit response value, Approve/Deny decision, and visual intent. Work
-  persists the complete approval card, renders advisory text and native choice
-  buttons, and resumes the same Agent session with the selected value.
-- **Native verification evidence.** Runtime Event v6 exposes bounded, redacted
-  Bash output with command, exit code, duration, truncation state, and command
-  or verification classification. Work persists this evidence and renders it
-  in a scrollable native Process Output panel.
 
 ## 0.5.0 - 2026-08-16
 
@@ -1110,8 +1280,6 @@ Milestone release consolidating everything since the 0.1.12 maturity-hardening
 baseline: a concurrent specialist team, humanlike behavior, graph-augmented
 memory, mid-turn interactivity, a multimedia tool suite, more channels, and
 hardened packaging/release automation.
-
-### Added
 
 #### Agent capabilities
 

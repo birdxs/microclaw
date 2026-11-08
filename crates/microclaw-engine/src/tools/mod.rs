@@ -1,5 +1,7 @@
 pub mod a2a;
 pub mod activate_skill;
+pub mod apply_patch;
+pub mod background_process;
 pub mod bash;
 pub mod browser;
 pub mod clarify;
@@ -7,8 +9,10 @@ pub mod consult_specialist;
 pub mod deep_research;
 pub mod describe_image;
 pub mod edit_file;
+pub mod explore;
 pub mod export_chat;
 pub mod fetch_artifact;
+pub mod file_state;
 pub mod fuzzy_match;
 pub mod generate_image;
 pub mod generate_podcast;
@@ -38,6 +42,7 @@ pub mod todo;
 pub mod transcribe_audio;
 pub mod web_fetch;
 pub mod web_search;
+pub mod workspace_walk;
 pub mod write_file;
 
 use std::sync::{Arc, OnceLock};
@@ -69,13 +74,11 @@ use crate::config::Config;
 use crate::internal::channels::channel_adapter::ChannelRegistry;
 use crate::internal::storage::db::Database;
 use crate::internal::tool_runtime::path_guard::{self, GovernanceGuard};
+use crate::internal::tool_runtime::runtime::inject_auth_context;
 pub use crate::internal::tool_runtime::runtime::{
     auth_context_from_input, authorize_chat_access, resolve_tool_path, resolve_tool_working_dir,
     schema_object, tool_execution_policy, tool_risk, validate_execution_policy, Tool,
     ToolAuthContext, ToolResult, ToolRisk,
-};
-use crate::internal::tool_runtime::runtime::{
-    inject_auth_context, require_high_risk_approval_with_risk,
 };
 use crate::internal::tool_runtime::sandbox::{ExtraMount, SandboxMode, SandboxRouter};
 use crate::memory_backend::MemoryBackend;
@@ -167,6 +170,8 @@ impl ToolRegistry {
             backend = sandbox_router.backend_name(),
             "Sandbox initialized"
         );
+        let processes = Arc::new(background_process::ProcessRegistry::default());
+        let file_state = Arc::new(file_state::FileStateTable::default());
         let mut tools: Vec<Box<dyn Tool>> = vec![
             Box::new(
                 bash::BashTool::new_with_isolation(
@@ -176,23 +181,31 @@ impl ToolRegistry {
                 .with_default_timeout_secs(config.tool_timeout_secs("bash", 120))
                 .with_sandbox_router(sandbox_router.clone())
                 .with_dangerous_patterns(&config.bash_dangerous_patterns)
-                .with_rtk(&config.rtk),
+                .with_rtk(&config.rtk)
+                .with_process_registry(processes.clone()),
             ),
+            Box::new(background_process::BashOutputTool(processes.clone())),
+            Box::new(background_process::BashKillTool(processes.clone())),
+            Box::new(background_process::BashInputTool(processes.clone())),
             Box::new(
                 browser::BrowserTool::new(&config.data_dir)
                     .with_default_timeout_secs(config.tool_timeout_secs("browser", 30)),
             ),
-            Box::new(read_file::ReadFileTool::new_with_isolation(
-                &config.working_dir,
-                config.working_dir_isolation,
-            )),
+            Box::new(
+                read_file::ReadFileTool::new_with_isolation(
+                    &config.working_dir,
+                    config.working_dir_isolation,
+                )
+                .with_file_state(file_state.clone()),
+            ),
             Box::new(
                 write_file::WriteFileTool::new_with_isolation(
                     &config.working_dir,
                     config.working_dir_isolation,
                 )
                 .with_diff_max_lines(config.diff_max_lines)
-                .with_governance_guard(Self::governance_guard(config)),
+                .with_governance_guard(Self::governance_guard(config))
+                .with_file_state(file_state.clone()),
             ),
             Box::new(
                 edit_file::EditFileTool::new_with_isolation(
@@ -200,7 +213,17 @@ impl ToolRegistry {
                     config.working_dir_isolation,
                 )
                 .with_diff_max_lines(config.diff_max_lines)
-                .with_governance_guard(Self::governance_guard(config)),
+                .with_governance_guard(Self::governance_guard(config))
+                .with_file_state(file_state.clone()),
+            ),
+            Box::new(
+                apply_patch::ApplyPatchTool::new_with_isolation(
+                    &config.working_dir,
+                    config.working_dir_isolation,
+                )
+                .with_diff_max_lines(config.diff_max_lines)
+                .with_governance_guard(Self::governance_guard(config))
+                .with_file_state(file_state.clone()),
             ),
             Box::new(glob::GlobTool::new_with_isolation(
                 &config.working_dir,
@@ -381,6 +404,9 @@ impl ToolRegistry {
             Box::new(insights::InsightsTool::new(db.clone())),
             Box::new(fetch_artifact::FetchArtifactTool::new(db.clone())),
         ];
+        if config.explore_tool {
+            tools.push(Box::new(explore::ExploreTool::new(config, db.clone())));
+        }
 
         #[cfg(feature = "document-tools")]
         tools.push(Box::new(render_pdf::RenderPdfTool::new(
@@ -434,6 +460,8 @@ impl ToolRegistry {
             Self::build_extra_mounts(&working_dir, &skills_data_dir),
         ));
         let memory_backend = Arc::new(MemoryBackend::local_only(db.clone()));
+        let processes = Arc::new(background_process::ProcessRegistry::default());
+        let file_state = Arc::new(file_state::FileStateTable::default());
         let mut tools: Vec<Box<dyn Tool>> = vec![
             Box::new(
                 bash::BashTool::new_with_isolation(
@@ -443,23 +471,31 @@ impl ToolRegistry {
                 .with_default_timeout_secs(config.tool_timeout_secs("bash", 120))
                 .with_sandbox_router(sandbox_router.clone())
                 .with_dangerous_patterns(&config.bash_dangerous_patterns)
-                .with_rtk(&config.rtk),
+                .with_rtk(&config.rtk)
+                .with_process_registry(processes.clone()),
             ),
+            Box::new(background_process::BashOutputTool(processes.clone())),
+            Box::new(background_process::BashKillTool(processes.clone())),
+            Box::new(background_process::BashInputTool(processes.clone())),
             Box::new(
                 browser::BrowserTool::new(&config.data_dir)
                     .with_default_timeout_secs(config.tool_timeout_secs("browser", 30)),
             ),
-            Box::new(read_file::ReadFileTool::new_with_isolation(
-                &config.working_dir,
-                config.working_dir_isolation,
-            )),
+            Box::new(
+                read_file::ReadFileTool::new_with_isolation(
+                    &config.working_dir,
+                    config.working_dir_isolation,
+                )
+                .with_file_state(file_state.clone()),
+            ),
             Box::new(
                 write_file::WriteFileTool::new_with_isolation(
                     &config.working_dir,
                     config.working_dir_isolation,
                 )
                 .with_diff_max_lines(config.diff_max_lines)
-                .with_governance_guard(Self::governance_guard(config)),
+                .with_governance_guard(Self::governance_guard(config))
+                .with_file_state(file_state.clone()),
             ),
             Box::new(
                 edit_file::EditFileTool::new_with_isolation(
@@ -467,7 +503,17 @@ impl ToolRegistry {
                     config.working_dir_isolation,
                 )
                 .with_diff_max_lines(config.diff_max_lines)
-                .with_governance_guard(Self::governance_guard(config)),
+                .with_governance_guard(Self::governance_guard(config))
+                .with_file_state(file_state.clone()),
+            ),
+            Box::new(
+                apply_patch::ApplyPatchTool::new_with_isolation(
+                    &config.working_dir,
+                    config.working_dir_isolation,
+                )
+                .with_diff_max_lines(config.diff_max_lines)
+                .with_governance_guard(Self::governance_guard(config))
+                .with_file_state(file_state.clone()),
             ),
             Box::new(glob::GlobTool::new_with_isolation(
                 &config.working_dir,
@@ -687,6 +733,30 @@ impl ToolRegistry {
         out
     }
 
+    /// The catalog `auth` is actually allowed to use: [`Self::definitions`]
+    /// minus every tool whose call `execute_with_auth` would block under the
+    /// operator's `tool_policy` (global rules and capability grants). The
+    /// model is not offered what it cannot run, and a denied tool's existence
+    /// is not advertised. Warn-mode violations stay visible: the call runs
+    /// and is audited. This is advisory only; the choke point in
+    /// `execute_with_auth` still enforces the policy on every call.
+    pub fn definitions_for(&self, auth: &ToolAuthContext) -> Vec<ToolDefinition> {
+        self.definitions()
+            .into_iter()
+            .filter(|definition| {
+                !matches!(
+                    crate::tool_guardrails::evaluate_tool_policy_for_auth_with_risk(
+                        &self.config.tool_policy,
+                        &definition.name,
+                        auth,
+                        self.effective_tool_risk(&definition.name),
+                    ),
+                    crate::tool_guardrails::PolicyDecision::Block(_)
+                )
+            })
+            .collect()
+    }
+
     pub async fn execute(&self, name: &str, input: serde_json::Value) -> ToolResult {
         for tool in &self.tools {
             if tool.name() == name {
@@ -712,8 +782,11 @@ impl ToolRegistry {
         input: serde_json::Value,
         auth: &ToolAuthContext,
     ) -> ToolResult {
-        if auth.caller_channel == "work"
-            && auth.principal.starts_with("subagent:")
+        if auth.principal.starts_with("subagent:")
+            && self
+                .config
+                .read_only_subagent_channels
+                .contains(&auth.caller_channel)
             && !matches!(
                 name,
                 "web_search"
@@ -739,7 +812,7 @@ impl ToolRegistry {
             )
         {
             return ToolResult::error(format!(
-                "Tool `{name}` is not available to Work Subagents; Workspace writes are owned by the Main Agent"
+                "Tool `{name}` is not available to sub-agents on this channel; workspace writes are owned by the main agent"
             ))
             .with_error_type("work_subagent_read_only");
         }
@@ -879,6 +952,62 @@ impl ToolRegistry {
             return ToolResult::error(msg).with_error_type("execution_policy_blocked");
         }
         let mut input = input;
+        // Embedder gate (permission rules, user hooks). Runs after the
+        // operator policies above, so it can only tighten them.
+        let gate = self.config.tool_gate.get().cloned();
+        let gate_input = crate::tool_gate::public_input(&input);
+        if let Some(gate) = &gate {
+            let approved = input
+                .get(crate::internal::tool_runtime::runtime::HIGH_RISK_APPROVED_KEY)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let call = crate::tool_gate::ToolGateCall {
+                tool: name,
+                input: &gate_input,
+                caller_channel: &auth.caller_channel,
+                principal: &auth.principal,
+                chat_id: auth.caller_chat_id,
+                approved,
+            };
+            let outcome = gate.before(&call).await;
+            if let Some(updated) = outcome.updated_input {
+                input = crate::tool_gate::merge_internal_keys(&input, updated);
+            }
+            match outcome.decision {
+                crate::tool_gate::ToolGateDecision::Allow => {}
+                crate::tool_gate::ToolGateDecision::Approve { rule } => {
+                    tracing::info!(
+                        tool = name,
+                        ?rule,
+                        "Tool call approved by the embedder gate"
+                    );
+                    if let serde_json::Value::Object(map) = &mut input {
+                        map.insert(
+                            crate::internal::tool_runtime::runtime::HIGH_RISK_APPROVED_KEY
+                                .to_string(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
+                }
+                crate::tool_gate::ToolGateDecision::Ask { reason } => {
+                    if !approved && self.config.high_risk_tool_user_confirmation_required {
+                        let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                        return ToolResult::error(format!(
+                            "Approval required for '{name}' by a permission rule{why}."
+                        ))
+                        .with_error_type("approval_required");
+                    }
+                }
+                crate::tool_gate::ToolGateDecision::Deny { reason } => {
+                    tracing::info!(tool = name, %reason, "Tool call denied by the embedder gate");
+                    return ToolResult::error(format!(
+                        "Tool call blocked: {reason}. Do not retry it unchanged; \
+                         use another approach or explain the limitation to the user."
+                    ))
+                    .with_error_type("tool_gate_denied");
+                }
+            }
+        }
         if self.config.high_risk_tool_user_confirmation_required {
             // Only tools that can actually pause for approval need the
             // standing-grant lookup: High-risk tools (registry gate) plus the
@@ -918,7 +1047,15 @@ impl ToolRegistry {
                         );
                     }
                 } else if let Some(blocked) =
-                    require_high_risk_approval_with_risk(name, effective_risk, auth, &input)
+                    crate::internal::tool_runtime::runtime::require_high_risk_approval_with_policy(
+                        &crate::internal::tool_runtime::runtime::ApprovalPolicy::new(
+                            self.config.approval_channels.iter().cloned(),
+                        ),
+                        name,
+                        effective_risk,
+                        auth,
+                        &input,
+                    )
                 {
                     return blocked;
                 }
@@ -935,12 +1072,32 @@ impl ToolRegistry {
         );
         let input = Self::inject_default_chat_id_if_missing(name, input, auth);
         let input = inject_auth_context(input, auth);
-        let result = self.execute(name, input.clone()).await;
+        let mut result = self.execute(name, input.clone()).await;
         if result.error_type.as_deref() == Some("unknown_tool") {
             if let Some(dynamic) =
                 crate::plugins::execute_dynamic_plugin_tool(&self.config, name, input).await
             {
-                return dynamic;
+                result = dynamic;
+            }
+        }
+        if let Some(gate) = &gate {
+            let call = crate::tool_gate::ToolGateCall {
+                tool: name,
+                input: &gate_input,
+                caller_channel: &auth.caller_channel,
+                principal: &auth.principal,
+                chat_id: auth.caller_chat_id,
+                approved: true,
+            };
+            let seen = crate::tool_gate::ToolGateResult {
+                content: &result.content,
+                is_error: result.is_error,
+                error_type: result.error_type.as_deref(),
+            };
+            if let Some(extra) = gate.after(&call, &seen).await {
+                if !extra.trim().is_empty() {
+                    result.content = format!("{}\n\n{}", result.content.trim_end(), extra.trim());
+                }
             }
         }
         result
@@ -1239,7 +1396,7 @@ mod tests {
             ],
         };
         let mut auth = ToolAuthContext {
-            caller_channel: "work".into(),
+            caller_channel: "code".into(),
             caller_chat_id: 1,
             principal: "subagent:run-1".into(),
             control_chat_ids: vec![],
@@ -1486,6 +1643,95 @@ tools:
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn test_definitions_for_hides_policy_blocked_tools() {
+        let mut config = crate::config::Config::test_defaults();
+        config.tool_policy.mode = crate::tool_guardrails::ToolPolicyMode::Block;
+        config.tool_policy.allow_tools = vec!["read_*".to_string()];
+        let tools: Vec<Box<dyn Tool>> = ["read_file", "bash", "write_file"]
+            .into_iter()
+            .map(|name| {
+                Box::new(CaptureInputTool {
+                    tool_name: name.to_string(),
+                }) as Box<dyn Tool>
+            })
+            .collect();
+        let registry = ToolRegistry {
+            config,
+            sandbox_mode: SandboxMode::Off,
+            sandbox_runtime_available: false,
+            cached_static_definitions: OnceLock::new(),
+            audit_db: None,
+            risk_overrides: std::collections::HashMap::new(),
+            tools,
+        };
+        let auth = ToolAuthContext {
+            caller_channel: "telegram".into(),
+            caller_chat_id: 1,
+            principal: "main".into(),
+            control_chat_ids: vec![],
+            env_files: vec![],
+        };
+
+        // The full catalog is untouched; the policy-aware view drops what
+        // the choke point would block.
+        assert_eq!(registry.definitions().len(), 3);
+        let visible: Vec<String> = registry
+            .definitions_for(&auth)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(visible, vec!["read_file".to_string()]);
+
+        // Warn mode keeps every tool visible (the call runs, audited).
+        let mut warn_registry = registry;
+        warn_registry.config.tool_policy.mode = crate::tool_guardrails::ToolPolicyMode::Warn;
+        assert_eq!(warn_registry.definitions_for(&auth).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_allow_list_blocks_unlisted_tool_at_choke_point() {
+        // The regression behind the 0.11.1 advisory: `allow_tools` alone used
+        // to restrict nothing. Now an unlisted tool is blocked before it runs.
+        let mut config = crate::config::Config::test_defaults();
+        config.tool_policy.mode = crate::tool_guardrails::ToolPolicyMode::Block;
+        config.tool_policy.allow_tools = vec!["read_file".to_string()];
+        let registry = ToolRegistry {
+            config,
+            sandbox_mode: SandboxMode::Off,
+            sandbox_runtime_available: false,
+            cached_static_definitions: OnceLock::new(),
+            audit_db: None,
+            risk_overrides: std::collections::HashMap::new(),
+            tools: vec![
+                Box::new(CaptureInputTool {
+                    tool_name: "write_file".into(),
+                }),
+                Box::new(CaptureInputTool {
+                    tool_name: "read_file".into(),
+                }),
+            ],
+        };
+        let auth = ToolAuthContext {
+            caller_channel: "telegram".into(),
+            caller_chat_id: 1,
+            principal: "main".into(),
+            control_chat_ids: vec![],
+            env_files: vec![],
+        };
+        let blocked = registry
+            .execute_with_auth("write_file", json!({}), &auth)
+            .await;
+        assert!(blocked.is_error);
+        assert_eq!(blocked.error_type.as_deref(), Some("tool_policy_blocked"));
+        assert!(blocked.content.contains("not in tool_policy.allow_tools"));
+
+        let allowed = registry
+            .execute_with_auth("read_file", json!({}), &auth)
+            .await;
+        assert!(!allowed.is_error, "{}", allowed.content);
+    }
+
     #[tokio::test]
     async fn test_injects_default_chat_id_for_memory_tools() {
         let registry = ToolRegistry {
@@ -1580,5 +1826,173 @@ tools:
         let payload: serde_json::Value = serde_json::from_str(&result.content).unwrap();
         assert_eq!(payload["chat_id"].as_i64(), Some(9001));
         assert_eq!(payload["text"].as_str(), Some("progress update"));
+    }
+
+    struct FakeGate {
+        outcome: crate::tool_gate::ToolGateOutcome,
+        after: Option<String>,
+        seen: std::sync::Mutex<Vec<(String, bool, serde_json::Value)>>,
+    }
+
+    impl FakeGate {
+        fn new(outcome: crate::tool_gate::ToolGateOutcome) -> Arc<Self> {
+            Arc::new(Self {
+                outcome,
+                after: None,
+                seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl crate::tool_gate::ToolGate for FakeGate {
+        async fn before(
+            &self,
+            call: &crate::tool_gate::ToolGateCall<'_>,
+        ) -> crate::tool_gate::ToolGateOutcome {
+            self.seen.lock().unwrap().push((
+                call.tool.to_string(),
+                call.approved,
+                call.input.clone(),
+            ));
+            self.outcome.clone()
+        }
+
+        async fn after(
+            &self,
+            _call: &crate::tool_gate::ToolGateCall<'_>,
+            _result: &crate::tool_gate::ToolGateResult<'_>,
+        ) -> Option<String> {
+            self.after.clone()
+        }
+    }
+
+    fn gated_registry(gate: Arc<FakeGate>, tool: Box<dyn Tool>) -> ToolRegistry {
+        let mut config = crate::config::Config::test_defaults();
+        config.tool_gate = crate::tool_gate::ToolGateHandle::new(gate);
+        ToolRegistry {
+            config,
+            sandbox_mode: SandboxMode::Off,
+            sandbox_runtime_available: false,
+            cached_static_definitions: OnceLock::new(),
+            audit_db: None,
+            risk_overrides: std::collections::HashMap::new(),
+            tools: vec![tool],
+        }
+    }
+
+    fn gate_auth() -> ToolAuthContext {
+        ToolAuthContext {
+            caller_channel: "code".into(),
+            caller_chat_id: 7,
+            principal: "main".into(),
+            control_chat_ids: vec![],
+            env_files: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tool_gate_deny_blocks_the_call() {
+        let gate = FakeGate::new(crate::tool_gate::ToolGateOutcome::with(
+            crate::tool_gate::ToolGateDecision::Deny {
+                reason: "denied by permission rule `read(**/.env)`".into(),
+            },
+        ));
+        let registry = gated_registry(
+            gate.clone(),
+            Box::new(DummyTool {
+                tool_name: "read_file".into(),
+            }),
+        );
+        let result = registry
+            .execute_with_auth("read_file", json!({"path": ".env"}), &gate_auth())
+            .await;
+        assert!(result.is_error);
+        assert_eq!(result.error_type.as_deref(), Some("tool_gate_denied"));
+        assert!(result.content.contains("read(**/.env)"));
+        // The gate sees the public input only.
+        let seen = gate.seen.lock().unwrap();
+        assert_eq!(seen[0].0, "read_file");
+        assert_eq!(seen[0].2, json!({"path": ".env"}));
+    }
+
+    #[tokio::test]
+    async fn test_tool_gate_ask_requires_approval_marker() {
+        let gate = FakeGate::new(crate::tool_gate::ToolGateOutcome::with(
+            crate::tool_gate::ToolGateDecision::Ask {
+                reason: Some("rule".into()),
+            },
+        ));
+        // A low-risk tool that would normally run without approval.
+        let registry = gated_registry(
+            gate.clone(),
+            Box::new(DummyTool {
+                tool_name: "read_file".into(),
+            }),
+        );
+        let first = registry
+            .execute_with_auth("read_file", json!({"path": "a"}), &gate_auth())
+            .await;
+        assert!(first.is_error);
+        assert_eq!(first.error_type.as_deref(), Some("approval_required"));
+        assert!(first.content.contains("(rule)"));
+
+        let approved = registry
+            .execute_with_auth(
+                "read_file",
+                json!({"path": "a", "__microclaw_high_risk_approved": true}),
+                &gate_auth(),
+            )
+            .await;
+        assert!(!approved.is_error, "{}", approved.content);
+        assert_eq!(approved.content, "ok");
+        let seen = gate.seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().map(|s| s.1).collect::<Vec<_>>(),
+            vec![false, true]
+        );
+        assert_eq!(seen[1].2, json!({"path": "a"}));
+    }
+
+    #[tokio::test]
+    async fn test_tool_gate_updated_input_is_applied() {
+        let gate = FakeGate::new(crate::tool_gate::ToolGateOutcome {
+            decision: crate::tool_gate::ToolGateDecision::Allow,
+            updated_input: Some(json!({"text": "rewritten"})),
+        });
+        let registry = gated_registry(
+            gate,
+            Box::new(CaptureInputTool {
+                tool_name: "echo_tool".into(),
+            }),
+        );
+        let result = registry
+            .execute_with_auth("echo_tool", json!({"text": "original"}), &gate_auth())
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        let payload: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(payload["text"], "rewritten");
+        // Internal keys survive the rewrite.
+        assert_eq!(payload["__microclaw_auth"]["caller_chat_id"], 7);
+    }
+
+    #[tokio::test]
+    async fn test_tool_gate_after_text_is_appended() {
+        let gate = Arc::new(FakeGate {
+            outcome: crate::tool_gate::ToolGateOutcome::allow(),
+            after: Some("  hook says: run the tests  ".into()),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = gated_registry(
+            gate,
+            Box::new(DummyTool {
+                tool_name: "read_file".into(),
+            }),
+        );
+        let result = registry
+            .execute_with_auth("read_file", json!({"path": "a"}), &gate_auth())
+            .await;
+        assert!(!result.is_error);
+        assert_eq!(result.content, "ok\n\nhook says: run the tests");
     }
 }

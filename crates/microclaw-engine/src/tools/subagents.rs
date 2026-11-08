@@ -301,10 +301,10 @@ impl SubagentRuntime {
 
 static RUNTIME: LazyLock<Mutex<Option<Arc<SubagentRuntime>>>> = LazyLock::new(|| Mutex::new(None));
 
-// Subagent runs must outlive the Tokio runtime of the foreground caller. Work
+// Subagent runs must outlive the Tokio runtime of the foreground caller. MicroClaw Code
 // intentionally creates a short-lived runtime for each turn; spawning on that
 // runtime used to abort accepted background runs as soon as the Main Agent
-// finished. A process-lifetime executor gives Server and Work the same durable
+// finished. A process-lifetime executor gives Server and Code the same durable
 // in-process lifecycle while SQLite remains the restart recovery authority.
 static TASK_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
@@ -597,7 +597,7 @@ async fn run_sub_agent_task(
     // The sub-agent's normal tools plus a synthetic `submit_result` tool used to
     // return the final structured result as validated tool input (native
     // constrained decoding) rather than hand-written JSON text.
-    let mut tool_defs = tools.definitions().to_vec();
+    let mut tool_defs = tools.definitions_for(&auth_context);
     tool_defs.push(submit_result_tool_definition());
 
     let profile = crate::tools::specialists::resolve_specialist(Some(specialist.as_str()));

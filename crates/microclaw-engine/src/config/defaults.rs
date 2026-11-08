@@ -192,6 +192,14 @@ pub(crate) fn default_high_risk_tool_user_confirmation_required() -> bool {
     true
 }
 
+pub(crate) fn default_approval_channels() -> Vec<String> {
+    vec!["web".into(), "code".into()]
+}
+
+pub(crate) fn default_read_only_subagent_channels() -> Vec<String> {
+    vec!["code".into()]
+}
+
 pub(crate) fn default_sandbox_image() -> String {
     "ubuntu:25.10".into()
 }
@@ -217,7 +225,15 @@ pub(crate) fn default_model_context_window() -> usize {
 }
 
 pub(crate) fn default_context_pressure_compact_pct() -> usize {
-    85
+    80
+}
+
+pub(crate) fn default_prune_protect_tokens() -> usize {
+    40_000
+}
+
+pub(crate) fn default_prune_minimum_tokens() -> usize {
+    20_000
 }
 
 pub(crate) fn default_file_diffs_in_chat() -> bool {

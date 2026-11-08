@@ -361,138 +361,92 @@ async fn enqueue_runtime_steering(
     Ok(true)
 }
 
-pub async fn process_with_agent(
-    state: &AppState,
-    context: AgentRequestContext<'_>,
-    override_prompt: Option<&str>,
-    image_data: Option<(String, String)>,
-) -> anyhow::Result<String> {
-    process_with_agent_with_events(state, context, override_prompt, image_data, None).await
+/// Everything one agent turn needs. Build it with [`AgentTurn::new`] and the
+/// setters, then run it with [`run_agent_turn`] — the single entry point of
+/// the agent loop for every channel, the scheduler, recovery and embedded
+/// runtimes.
+pub struct AgentTurn<'a> {
+    pub context: AgentRequestContext<'a>,
+    /// Prompt that replaces the stored user messages (scheduler, recovery).
+    pub override_prompt: Option<&'a str>,
+    /// `(base64, media type)` image attached to the user message.
+    pub image_data: Option<(String, String)>,
+    /// Receives the turn's events as they happen.
+    pub event_tx: Option<&'a UnboundedSender<AgentEvent>>,
+    /// An already-held per-chat turn lock (otherwise one is acquired).
+    pub turn_guard: Option<crate::chat_turn_queue::TurnGuard>,
+    /// Continue an interrupted turn from its durable checkpoint.
+    pub resume_interrupted: bool,
+    /// Caller-owned durable experience id.
+    pub experience_run_id: Option<String>,
+    /// Agent identity, prompt, Skills and tool policy.
+    pub profile: AgentProfile,
 }
 
-/// Run the shared loop with a caller-owned durable experience id. This lets
-/// supervisors close the record even if they time out and drop the future.
-pub async fn process_with_agent_with_experience_id(
-    state: &AppState,
-    context: AgentRequestContext<'_>,
-    override_prompt: Option<&str>,
-    image_data: Option<(String, String)>,
-    experience_run_id: String,
-) -> anyhow::Result<String> {
-    process_with_agent_with_events_guarded_mode(
-        state,
-        context,
-        override_prompt,
-        image_data,
-        None,
-        None,
-        false,
-        Some(experience_run_id),
-    )
-    .await
+impl<'a> AgentTurn<'a> {
+    pub fn new(context: AgentRequestContext<'a>) -> Self {
+        Self {
+            context,
+            override_prompt: None,
+            image_data: None,
+            event_tx: None,
+            turn_guard: None,
+            resume_interrupted: false,
+            experience_run_id: None,
+            profile: AgentProfile::default(),
+        }
+    }
+
+    pub fn override_prompt(mut self, prompt: Option<&'a str>) -> Self {
+        self.override_prompt = prompt;
+        self
+    }
+
+    pub fn image(mut self, image_data: Option<(String, String)>) -> Self {
+        self.image_data = image_data;
+        self
+    }
+
+    pub fn events(mut self, event_tx: Option<&'a UnboundedSender<AgentEvent>>) -> Self {
+        self.event_tx = event_tx;
+        self
+    }
+
+    pub fn turn_guard(mut self, guard: Option<crate::chat_turn_queue::TurnGuard>) -> Self {
+        self.turn_guard = guard;
+        self
+    }
+
+    pub fn resume_interrupted(mut self, resume: bool) -> Self {
+        self.resume_interrupted = resume;
+        self
+    }
+
+    pub fn experience_run_id(mut self, id: Option<String>) -> Self {
+        self.experience_run_id = id;
+        self
+    }
+
+    pub fn profile(mut self, profile: AgentProfile) -> Self {
+        self.profile = profile;
+        self
+    }
 }
 
-pub async fn process_with_agent_with_events(
-    state: &AppState,
-    context: AgentRequestContext<'_>,
-    override_prompt: Option<&str>,
-    image_data: Option<(String, String)>,
-    event_tx: Option<&UnboundedSender<AgentEvent>>,
-) -> anyhow::Result<String> {
-    process_with_agent_with_events_guarded(
-        state,
-        context,
-        override_prompt,
-        image_data,
-        event_tx,
-        None,
-    )
-    .await
-}
-
-pub async fn process_with_agent_with_events_guarded(
-    state: &AppState,
-    context: AgentRequestContext<'_>,
-    override_prompt: Option<&str>,
-    image_data: Option<(String, String)>,
-    event_tx: Option<&UnboundedSender<AgentEvent>>,
-    turn_guard: Option<crate::chat_turn_queue::TurnGuard>,
-) -> anyhow::Result<String> {
-    process_with_agent_with_events_guarded_mode(
-        state,
-        context,
-        override_prompt,
-        image_data,
-        event_tx,
-        turn_guard,
-        false,
-        None,
-    )
-    .await
-}
-
-/// Continue an interactive turn from a durable, provider-neutral checkpoint.
-///
-/// Startup recovery restores the checkpoint into `sessions` first. The
-/// runtime prompt is deliberately an override so explicit-memory fast paths
-/// cannot re-handle the original user message, while `track_turn=true` keeps
-/// the resumed run itself crash recoverable.
-pub async fn resume_interrupted_turn(
-    state: &AppState,
-    context: AgentRequestContext<'_>,
-) -> anyhow::Result<String> {
-    process_with_agent_with_events_guarded_mode(
-        state,
-        context,
-        Some(RUNTIME_RESUME_PROMPT),
-        None,
-        None,
-        None,
-        true,
-        None,
-    )
-    .await
-}
-
-// The private choke point keeps channel context, event delivery, turn
-// ownership, recovery mode, and durable experience identity explicit.
-#[allow(clippy::too_many_arguments)]
-async fn process_with_agent_with_events_guarded_mode(
-    state: &AppState,
-    context: AgentRequestContext<'_>,
-    override_prompt: Option<&str>,
-    image_data: Option<(String, String)>,
-    event_tx: Option<&UnboundedSender<AgentEvent>>,
-    turn_guard: Option<crate::chat_turn_queue::TurnGuard>,
-    resume_interrupted: bool,
-    experience_run_id_override: Option<String>,
-) -> anyhow::Result<String> {
-    process_with_agent_profile_guarded_mode(
-        state,
+/// Run one agent turn. This is the single entry point of the agent loop;
+/// the `process_with_agent*` functions are shorthands for common shapes of
+/// [`AgentTurn`].
+pub async fn run_agent_turn(state: &AppState, turn: AgentTurn<'_>) -> anyhow::Result<String> {
+    let AgentTurn {
         context,
         override_prompt,
         image_data,
         event_tx,
         turn_guard,
         resume_interrupted,
-        experience_run_id_override,
-        AgentProfile::default(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn process_with_agent_profile_guarded_mode(
-    state: &AppState,
-    context: AgentRequestContext<'_>,
-    override_prompt: Option<&str>,
-    image_data: Option<(String, String)>,
-    event_tx: Option<&UnboundedSender<AgentEvent>>,
-    turn_guard: Option<crate::chat_turn_queue::TurnGuard>,
-    resume_interrupted: bool,
-    experience_run_id_override: Option<String>,
-    profile: AgentProfile,
-) -> anyhow::Result<String> {
+        experience_run_id: experience_run_id_override,
+        profile,
+    } = turn;
     let executor = AgentTurnExecutor {
         state: state.clone(),
         override_prompt: override_prompt.map(str::to_string),
@@ -541,6 +495,95 @@ pub(crate) async fn process_with_agent_profile_guarded_mode(
                 .unwrap_or_else(|| format!("agent run ended with status {:?}", result.status))
         )),
     }
+}
+
+pub async fn process_with_agent(
+    state: &AppState,
+    context: AgentRequestContext<'_>,
+    override_prompt: Option<&str>,
+    image_data: Option<(String, String)>,
+) -> anyhow::Result<String> {
+    run_agent_turn(
+        state,
+        AgentTurn::new(context)
+            .override_prompt(override_prompt)
+            .image(image_data),
+    )
+    .await
+}
+
+/// Run the shared loop with a caller-owned durable experience id. This lets
+/// supervisors close the record even if they time out and drop the future.
+pub async fn process_with_agent_with_experience_id(
+    state: &AppState,
+    context: AgentRequestContext<'_>,
+    override_prompt: Option<&str>,
+    image_data: Option<(String, String)>,
+    experience_run_id: String,
+) -> anyhow::Result<String> {
+    run_agent_turn(
+        state,
+        AgentTurn::new(context)
+            .override_prompt(override_prompt)
+            .image(image_data)
+            .experience_run_id(Some(experience_run_id)),
+    )
+    .await
+}
+
+pub async fn process_with_agent_with_events(
+    state: &AppState,
+    context: AgentRequestContext<'_>,
+    override_prompt: Option<&str>,
+    image_data: Option<(String, String)>,
+    event_tx: Option<&UnboundedSender<AgentEvent>>,
+) -> anyhow::Result<String> {
+    run_agent_turn(
+        state,
+        AgentTurn::new(context)
+            .override_prompt(override_prompt)
+            .image(image_data)
+            .events(event_tx),
+    )
+    .await
+}
+
+pub async fn process_with_agent_with_events_guarded(
+    state: &AppState,
+    context: AgentRequestContext<'_>,
+    override_prompt: Option<&str>,
+    image_data: Option<(String, String)>,
+    event_tx: Option<&UnboundedSender<AgentEvent>>,
+    turn_guard: Option<crate::chat_turn_queue::TurnGuard>,
+) -> anyhow::Result<String> {
+    run_agent_turn(
+        state,
+        AgentTurn::new(context)
+            .override_prompt(override_prompt)
+            .image(image_data)
+            .events(event_tx)
+            .turn_guard(turn_guard),
+    )
+    .await
+}
+
+/// Continue an interactive turn from a durable, provider-neutral checkpoint.
+///
+/// Startup recovery restores the checkpoint into `sessions` first. The
+/// runtime prompt is deliberately an override so explicit-memory fast paths
+/// cannot re-handle the original user message, while `track_turn=true` keeps
+/// the resumed run itself crash recoverable.
+pub async fn resume_interrupted_turn(
+    state: &AppState,
+    context: AgentRequestContext<'_>,
+) -> anyhow::Result<String> {
+    run_agent_turn(
+        state,
+        AgentTurn::new(context)
+            .override_prompt(Some(RUNTIME_RESUME_PROMPT))
+            .resume_interrupted(true),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -900,7 +943,7 @@ fn build_provider_runtime_config(
     cfg
 }
 
-async fn resolve_effective_provider_and_model(
+pub(crate) async fn resolve_effective_provider_and_model(
     state: &AppState,
     caller_channel: &str,
     chat_id: i64,
@@ -1030,6 +1073,34 @@ pub(crate) enum ApprovalReply {
     DenyOrOther,
 }
 
+/// What an approving reply to a paused `tool` call is rewritten to, so the
+/// model retries the call instead of asking again.
+pub(crate) fn approval_granted_instruction(tool: &str, reply: ApprovalReply) -> String {
+    let scope = if reply == ApprovalReply::ApproveAlways {
+        " and allowed it for the rest of this chat"
+    } else {
+        ""
+    };
+    format!(
+        "[approval_granted]: The user approved the `{tool}` call that was waiting for \
+         approval{scope}. Run that call again now, unchanged, and continue the task."
+    )
+}
+
+/// What a bare "3" (the card's deny option) is rewritten to.
+pub(crate) fn approval_denied_instruction(tool: &str) -> String {
+    format!(
+        "[approval_denied]: The user denied the `{tool}` call that was waiting for approval; \
+         it was not executed. Do not retry it unchanged. Continue without it, or explain \
+         what you need and why."
+    )
+}
+
+/// Whether `text` is just the approval card's deny option.
+pub(crate) fn is_bare_denial(text: &str) -> bool {
+    strip_xml_like_tags(text).trim() == "3"
+}
+
 pub(crate) fn parse_approval_reply(text: &str) -> ApprovalReply {
     let cleaned = strip_xml_like_tags(text);
     let normalized = cleaned.trim().to_ascii_lowercase();
@@ -1118,6 +1189,35 @@ fn pending_approval_tool(value: &str, now: chrono::DateTime<chrono::Utc>) -> Opt
     }
 }
 
+/// The option card attached to every `ApprovalRequired` event.
+pub(crate) fn approval_options(
+    tool_name: &str,
+) -> Vec<microclaw_core::runtime_event::RuntimeApprovalOption> {
+    use microclaw_core::runtime_event::{
+        RuntimeApprovalDecision, RuntimeApprovalOption, RuntimeApprovalOptionKind,
+    };
+    vec![
+        RuntimeApprovalOption {
+            value: "1".into(),
+            label: "Approve once".into(),
+            kind: RuntimeApprovalOptionKind::Primary,
+            decision: RuntimeApprovalDecision::Approve,
+        },
+        RuntimeApprovalOption {
+            value: "2".into(),
+            label: format!("Always allow '{tool_name}' in this chat"),
+            kind: RuntimeApprovalOptionKind::Secondary,
+            decision: RuntimeApprovalDecision::Approve,
+        },
+        RuntimeApprovalOption {
+            value: "3".into(),
+            label: "Deny".into(),
+            kind: RuntimeApprovalOptionKind::Danger,
+            decision: RuntimeApprovalDecision::Deny,
+        },
+    ]
+}
+
 const APPROVAL_REVIEWER_SYSTEM_PROMPT: &str = "You are a security reviewer annotating a \
 high-risk tool call that is waiting for human approval. Reply with exactly one line, at most \
 140 characters: a verdict word (SAFE, CAUTION, or DANGEROUS) followed by a short reason. You \
@@ -1127,7 +1227,7 @@ cannot approve or deny anything; a human decides.";
 /// `None` unless `aux_models.approval_reviewer` is set (no fallback to the
 /// main model — enabling the reviewer is an explicit operator choice) or
 /// when the review call fails; failures never block the approval prompt.
-async fn review_high_risk_action(
+pub(crate) async fn review_high_risk_action(
     state: &AppState,
     tool_name: &str,
     preview: Option<&str>,
@@ -1698,6 +1798,21 @@ async fn process_with_agent_logic(
         {
             let reply = parse_approval_reply(&latest_user_text_for_approval);
             explicit_user_approval = reply != ApprovalReply::DenyOrOther;
+            if explicit_user_approval {
+                // A bare "1" / "approve" after an approval_required tool
+                // result is ambiguous to many models; say what it means so
+                // the paused call is retried (the gate then honours it).
+                if let Some(idx) = messages.iter().rposition(|m| m.role == "user") {
+                    messages[idx].content =
+                        MessageContent::Text(approval_granted_instruction(&tool, reply));
+                }
+                info!(chat_id, tool = %tool, "Approval reply — retrying the paused call");
+            } else if is_bare_denial(&latest_user_text_for_approval) {
+                if let Some(idx) = messages.iter().rposition(|m| m.role == "user") {
+                    messages[idx].content =
+                        MessageContent::Text(approval_denied_instruction(&tool));
+                }
+            }
             if reply == ApprovalReply::ApproveAlways {
                 let grant_key = format!("approved_tool:{chat_id}:{tool}");
                 let _ = call_blocking(state.db.clone(), move |db| {
@@ -2024,43 +2139,48 @@ async fn process_with_agent_logic(
         return Ok("I didn't receive any message to process.".into());
     }
 
-    // Compact if messages exceed threshold
-    if messages.len() > state.config.max_session_messages {
-        let msg_count_before = messages.len();
-        archive_conversation(
-            &state.config.data_dir,
-            context.caller_channel,
-            chat_id,
-            &messages,
-        );
-        messages = compact_messages(
-            state,
-            context.caller_channel,
-            chat_id,
-            &messages,
-            state.config.compact_keep_recent,
-        )
-        .await;
-        info!(
-            chat_id,
-            messages_before = msg_count_before,
-            messages_after = messages.len(),
-            "Context compacted"
-        );
-    }
-
     if plan_mode_active {
         system_prompt.push_str(PLAN_MODE_SYSTEM_SUFFIX);
     }
 
     let learning_foundry_mode = context.caller_channel == "learning_foundry";
+    let mut skill_env_files: Vec<String> = {
+        let db = state.db.clone();
+        call_blocking(db, move |db| db.load_session_skill_envs(chat_id))
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    };
+    let mut tool_auth = ToolAuthContext {
+        caller_channel: context.caller_channel.to_string(),
+        caller_chat_id: chat_id,
+        principal: if learning_foundry_mode {
+            "learning_foundry".to_string()
+        } else {
+            "main".to_string()
+        },
+        control_chat_ids: state.config.control_chat_ids.clone(),
+        env_files: skill_env_files.clone(),
+    };
+    // Catalog already narrowed by the operator's tool_policy: tools the
+    // choke point would block are not offered to the model at all.
+    let available_tools = state.tools.definitions_for(&tool_auth);
     let profile_read_only = runtime_profile
         .as_ref()
         .is_some_and(|profile| profile.tool_policy == ToolPolicy::ReadOnly);
-    let tool_defs = if profile_read_only {
-        state
-            .tools
-            .definitions()
+    let profile_workspace_write = runtime_profile
+        .as_ref()
+        .is_some_and(|profile| profile.tool_policy == ToolPolicy::WorkspaceWrite);
+    let tool_defs = if profile_workspace_write {
+        available_tools
+            .iter()
+            .filter(|definition| {
+                crate::internal::tool_runtime::runtime::is_workspace_tool(&definition.name)
+            })
+            .cloned()
+            .collect()
+    } else if profile_read_only {
+        available_tools
             .iter()
             .filter(|definition| {
                 matches!(
@@ -2074,9 +2194,7 @@ async fn process_with_agent_logic(
             .collect()
     } else if plan_mode_active {
         // Read-only research tools only — nothing that mutates state.
-        state
-            .tools
-            .definitions()
+        available_tools
             .iter()
             .filter(|definition| {
                 matches!(
@@ -2089,9 +2207,7 @@ async fn process_with_agent_logic(
             .cloned()
             .collect()
     } else if learning_foundry_mode {
-        state
-            .tools
-            .definitions()
+        available_tools
             .into_iter()
             .filter(|definition| {
                 matches!(
@@ -2112,32 +2228,18 @@ async fn process_with_agent_logic(
             })
             .collect()
     } else {
-        state.tools.definitions().to_vec()
+        available_tools
     };
-    let profile_allowed_tools = profile_read_only.then(|| {
+    let mut tool_defs: Vec<microclaw_core::llm_types::ToolDefinition> = tool_defs;
+    if state.config.context_tools && !plan_mode_active && !learning_foundry_mode {
+        tool_defs.extend(crate::context_window::context_tool_definitions());
+    }
+    let profile_allowed_tools = (profile_read_only || profile_workspace_write).then(|| {
         tool_defs
             .iter()
             .map(|definition| definition.name.clone())
             .collect::<std::collections::HashSet<_>>()
     });
-    let mut skill_env_files: Vec<String> = {
-        let db = state.db.clone();
-        call_blocking(db, move |db| db.load_session_skill_envs(chat_id))
-            .await?
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default()
-    };
-    let mut tool_auth = ToolAuthContext {
-        caller_channel: context.caller_channel.to_string(),
-        caller_chat_id: chat_id,
-        principal: if learning_foundry_mode {
-            "learning_foundry".to_string()
-        } else {
-            "main".to_string()
-        },
-        control_chat_ids: state.config.control_chat_ids.clone(),
-        env_files: skill_env_files.clone(),
-    };
 
     // Agentic tool-use loop
     let mut failed_tools: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -2157,6 +2259,73 @@ async fn process_with_agent_logic(
     } else {
         None
     };
+    // Pre-turn compaction: by message count (chat channels, when
+    // `max_session_messages` > 0) or by estimated tokens against the model's
+    // context budget.
+    let context_budget =
+        crate::context_window::ContextBudget::for_model(&state.config, &effective_model);
+    let fixed_prompt_tokens = crate::context_window::estimate_text_tokens(&system_prompt)
+        + crate::context_window::estimate_text_tokens(
+            &serde_json::to_string(&tool_defs).unwrap_or_default(),
+        );
+    {
+        let estimated =
+            fixed_prompt_tokens + crate::context_window::estimate_messages_tokens(&messages);
+        let by_count = state.config.max_session_messages > 0
+            && messages.len() > state.config.max_session_messages;
+        let by_tokens = context_budget.over(estimated);
+        if by_count || by_tokens {
+            let msg_count_before = messages.len();
+            archive_conversation(
+                &state.config.data_dir,
+                context.caller_channel,
+                chat_id,
+                &messages,
+            );
+            let outcome = compact_conversation(
+                state,
+                context.caller_channel,
+                chat_id,
+                &messages,
+                CompactOptions {
+                    keep_recent: state.config.compact_keep_recent,
+                    target_tokens: by_tokens.then(|| {
+                        (context_budget.threshold * 3 / 4).saturating_sub(fixed_prompt_tokens)
+                    }),
+                    force_summary: by_count && !by_tokens,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if outcome.changed() {
+                info!(
+                    chat_id,
+                    method = outcome.method,
+                    messages_before = msg_count_before,
+                    messages_after = outcome.messages.len(),
+                    tokens_before = outcome.tokens_before,
+                    tokens_after = outcome.tokens_after,
+                    "Context compacted"
+                );
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(outcome.event(
+                        if by_tokens {
+                            "context_budget"
+                        } else {
+                            "message_count"
+                        },
+                        msg_count_before,
+                    ));
+                }
+                messages = outcome.messages;
+            }
+        }
+    }
+    // Automatic compactions this turn; a third one in a row means the
+    // conversation cannot be reduced further and the loop stops trying.
+    let mut pressure_compactions: usize = 0;
+    // `context_note` checkpoints of this turn: (id, message count to keep).
+    let mut context_checkpoints: Vec<(String, usize)> = Vec::new();
     let mut consecutive_send_message_calls: usize = 0;
     let mut last_tool_use_fingerprint: Option<String> = None;
     let mut repeated_tool_use_streak: usize = 0;
@@ -2232,34 +2401,53 @@ async fn process_with_agent_logic(
     let mut self_recheck_done = false;
     for iteration in 0..state.config.max_tool_iterations {
         // Context-pressure compaction: when the previous request already
-        // consumed more than `context_pressure_compact_pct` of the model's
-        // window, compact mid-turn instead of running into a hard overflow.
-        let pressure_pct = state.config.context_pressure_compact_pct;
-        if pressure_pct > 0 && last_observed_input_tokens > 0 {
-            let threshold = state
-                .config
-                .model_context_window
-                .saturating_mul(pressure_pct)
-                / 100;
-            if last_observed_input_tokens as usize >= threshold
-                && messages.len() > state.config.compact_keep_recent
-            {
-                info!(
-                    chat_id,
-                    last_observed_input_tokens,
-                    threshold,
-                    "Context pressure: compacting session mid-turn"
-                );
-                messages = compact_messages(
-                    state,
-                    context.caller_channel,
-                    chat_id,
-                    &messages,
-                    state.config.compact_keep_recent,
-                )
-                .await;
-                last_observed_input_tokens = 0;
+        // used more than the automatic-compaction threshold of the model's
+        // window, reduce the conversation before the next call overflows.
+        if context_budget.over(last_observed_input_tokens.max(0) as usize)
+            && pressure_compactions < 2
+        {
+            info!(
+                chat_id,
+                last_observed_input_tokens,
+                threshold = context_budget.threshold,
+                "Context pressure: compacting session mid-turn"
+            );
+            archive_conversation(
+                &state.config.data_dir,
+                context.caller_channel,
+                chat_id,
+                &messages,
+            );
+            let msg_count_before = messages.len();
+            let overhead = (last_observed_input_tokens.max(0) as usize)
+                .saturating_sub(crate::context_window::estimate_messages_tokens(&messages));
+            let outcome = compact_conversation(
+                state,
+                context.caller_channel,
+                chat_id,
+                &messages,
+                CompactOptions {
+                    keep_recent: state.config.compact_keep_recent,
+                    target_tokens: Some(
+                        (context_budget.threshold * 3 / 4).saturating_sub(overhead),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await;
+            pressure_compactions += 1;
+            if outcome.changed() {
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(outcome.event("context_pressure", msg_count_before));
+                }
+                messages = outcome.messages;
+                context_checkpoints.clear();
+            } else {
+                // Nothing left to reduce: stop retrying this turn.
+                pressure_compactions = usize::MAX;
+                warn!(chat_id, "Context pressure: nothing left to compact");
             }
+            last_observed_input_tokens = 0;
         }
         // Safe replay boundary: all preceding tool calls have paired results
         // and no tool is currently executing.
@@ -2312,6 +2500,17 @@ async fn process_with_agent_logic(
                 }
             }
         }
+        // The budget line rides on the newest message of the request only, so
+        // the cached prefix (and the persisted history) stays unchanged.
+        let budget_line =
+            (state.config.context_tools || state.config.context_budget_hint).then(|| {
+                let used = if last_observed_input_tokens > 0 {
+                    last_observed_input_tokens as usize
+                } else {
+                    fixed_prompt_tokens + crate::context_window::estimate_messages_tokens(&messages)
+                };
+                crate::context_window::budget_note(&context_budget, used)
+            });
         let llm_span_id = new_span_id();
         let llm_start = now_unix_nano();
 
@@ -2332,7 +2531,10 @@ async fn process_with_agent_logic(
                     provider
                         .send_message_stream_with_model(
                             &system_prompt,
-                            attach_turn_context(&messages, &turn_context_block),
+                            with_budget_line(
+                                attach_turn_context(&messages, &turn_context_block),
+                                budget_line.as_deref(),
+                            ),
                             Some(tool_defs.clone()),
                             Some(&llm_tx),
                             Some(&effective_model),
@@ -2343,7 +2545,10 @@ async fn process_with_agent_logic(
                         .llm
                         .send_message_stream_with_model(
                             &system_prompt,
-                            attach_turn_context(&messages, &turn_context_block),
+                            with_budget_line(
+                                attach_turn_context(&messages, &turn_context_block),
+                                budget_line.as_deref(),
+                            ),
                             Some(tool_defs.clone()),
                             Some(&llm_tx),
                             Some(&effective_model),
@@ -2357,7 +2562,10 @@ async fn process_with_agent_logic(
                 provider
                     .send_message_with_model(
                         &system_prompt,
-                        attach_turn_context(&messages, &turn_context_block),
+                        with_budget_line(
+                            attach_turn_context(&messages, &turn_context_block),
+                            budget_line.as_deref(),
+                        ),
                         Some(tool_defs.clone()),
                         Some(&effective_model),
                     )
@@ -2367,7 +2575,10 @@ async fn process_with_agent_logic(
                     .llm
                     .send_message_with_model(
                         &system_prompt,
-                        attach_turn_context(&messages, &turn_context_block),
+                        with_budget_line(
+                            attach_turn_context(&messages, &turn_context_block),
+                            budget_line.as_deref(),
+                        ),
                         Some(tool_defs.clone()),
                         Some(&effective_model),
                     )
@@ -2375,25 +2586,40 @@ async fn process_with_agent_logic(
             };
             match attempt {
                 Ok(response) => break response,
-                Err(e)
-                    if !overflow_retry_done
-                        && crate::llm::is_context_overflow_error(&e)
-                        && messages.len() > state.config.compact_keep_recent =>
-                {
+                Err(e) if !overflow_retry_done && crate::llm::is_context_overflow_error(&e) => {
                     warn!(
                         chat_id,
                         iteration = iteration + 1,
                         "Provider reported context overflow; compacting session and retrying once"
                     );
                     overflow_retry_done = true;
-                    messages = compact_messages(
+                    archive_conversation(
+                        &state.config.data_dir,
+                        context.caller_channel,
+                        chat_id,
+                        &messages,
+                    );
+                    let msg_count_before = messages.len();
+                    let outcome = compact_conversation(
                         state,
                         context.caller_channel,
                         chat_id,
                         &messages,
-                        state.config.compact_keep_recent,
+                        CompactOptions {
+                            keep_recent: state.config.compact_keep_recent,
+                            force_summary: true,
+                            ..Default::default()
+                        },
                     )
                     .await;
+                    if !outcome.changed() {
+                        return Err(e.into());
+                    }
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(outcome.event("context_overflow", msg_count_before));
+                    }
+                    messages = outcome.messages;
+                    context_checkpoints.clear();
                     last_observed_input_tokens = 0;
                 }
                 Err(e) => return Err(e.into()),
@@ -2791,7 +3017,7 @@ async fn process_with_agent_logic(
         if stop_reason == "tool_use" {
             for block in &response.content {
                 if let ResponseContentBlock::ToolUse { name, .. } = block {
-                    if name == "edit_file" || name == "write_file" {
+                    if matches!(name.as_str(), "edit_file" | "write_file" | "apply_patch") {
                         file_modifying_tool_used = true;
                     }
                     if !tools_used_this_turn.contains(name) {
@@ -2919,10 +3145,17 @@ async fn process_with_agent_logic(
                         call.id.clone(),
                         ContentBlock::ToolResult {
                             tool_use_id: call.id,
-                            content: format!(
-                                "Tool `{}` is unavailable because this Agent Profile is read-only.",
-                                call.name
-                            ),
+                            content: if profile_read_only {
+                                format!(
+                                    "Tool `{}` is unavailable because this Agent Profile is read-only.",
+                                    call.name
+                                )
+                            } else {
+                                format!(
+                                    "Tool `{}` is unavailable because this Agent Profile is limited to workspace tools.",
+                                    call.name
+                                )
+                            },
                             is_error: Some(true),
                         },
                     ));
@@ -2962,6 +3195,87 @@ async fn process_with_agent_logic(
                     pending_calls.push(call);
                 }
             }
+
+            // Context tools are handled here, not by the registry: they act on
+            // this loop's conversation.
+            let mut pending_rewind: Option<(usize, String)> = None;
+            pending_calls.retain(|call| {
+                let result = match call.name.as_str() {
+                    "context_note" => {
+                        let note = call
+                            .input
+                            .get("note")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let id = format!("cp-{}", context_checkpoints.len() + 1);
+                        // Keep everything up to and including the tool results
+                        // that answer this call.
+                        context_checkpoints.push((id.clone(), messages.len() + 1));
+                        Some((
+                            format!("Checkpoint {id} saved. Note: {note}"),
+                            false,
+                        ))
+                    }
+                    "rewind_context" => {
+                        let target = call
+                            .input
+                            .get("checkpoint")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let note = call
+                            .input
+                            .get("note")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        match context_checkpoints.iter().find(|(id, _)| id == target) {
+                            Some((_, keep)) if note.is_empty() => {
+                                let _ = keep;
+                                Some(("rewind_context needs a `note` for your earlier self".into(), true))
+                            }
+                            Some((_, keep)) => {
+                                pending_rewind = Some((*keep, format!(
+                                    "[Context rewound to checkpoint {target}; the steps after it were removed. Note from your later self: {note}]"
+                                )));
+                                Some((format!("Rewinding to {target}."), false))
+                            }
+                            None => Some((
+                                format!(
+                                    "Unknown checkpoint `{target}`. Known checkpoints this turn: {}",
+                                    if context_checkpoints.is_empty() {
+                                        "none (create one with context_note)".to_string()
+                                    } else {
+                                        context_checkpoints
+                                            .iter()
+                                            .map(|(id, _)| id.clone())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    }
+                                ),
+                                true,
+                            )),
+                        }
+                    }
+                    _ => None,
+                };
+                match result {
+                    Some((content, is_error)) => {
+                        short_circuit_results.push((
+                            call.id.clone(),
+                            ContentBlock::ToolResult {
+                                tool_use_id: call.id.clone(),
+                                content,
+                                is_error: is_error.then_some(true),
+                            },
+                        ));
+                        false
+                    }
+                    None => true,
+                }
+            });
 
             let mut batch_ctx = crate::tool_executor::ToolBatchContext {
                 failed_tools: failed_tools.clone(),
@@ -3157,6 +3471,40 @@ async fn process_with_agent_logic(
                 role: "user".into(),
                 content: MessageContent::Blocks(tool_results),
             });
+            if let Some((keep, note)) = pending_rewind.take() {
+                if keep > 0 && keep < messages.len() {
+                    let before = messages.len();
+                    let tokens_before = crate::context_window::estimate_messages_tokens(&messages);
+                    messages.truncate(keep);
+                    if let Some(Message {
+                        content: MessageContent::Blocks(blocks),
+                        ..
+                    }) = messages.last_mut()
+                    {
+                        blocks.push(ContentBlock::Text { text: note });
+                    }
+                    context_checkpoints.retain(|(_, k)| *k <= keep);
+                    last_observed_input_tokens = 0;
+                    info!(
+                        chat_id,
+                        before,
+                        after = messages.len(),
+                        "Context rewound by the model"
+                    );
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(AgentEvent::ContextCompacted {
+                            method: "rewound".into(),
+                            trigger: "model".into(),
+                            tokens_before: tokens_before as u64,
+                            tokens_after: crate::context_window::estimate_messages_tokens(&messages)
+                                as u64,
+                            messages_before: before,
+                            messages_after: messages.len(),
+                            duration_ms: 0,
+                        });
+                    }
+                }
+            }
             checkpoint_turn_state(
                 state,
                 chat_id,
@@ -3209,26 +3557,7 @@ async fn process_with_agent_logic(
                         approval_id: uuid::Uuid::new_v4().to_string(),
                         tool: tool_name.clone(),
                         preview: batch_ctx.waiting_approval_preview.clone(),
-                        options: vec![
-                            microclaw_core::runtime_event::RuntimeApprovalOption {
-                                value: "1".into(),
-                                label: "Approve once".into(),
-                                kind: microclaw_core::runtime_event::RuntimeApprovalOptionKind::Primary,
-                                decision: microclaw_core::runtime_event::RuntimeApprovalDecision::Approve,
-                            },
-                            microclaw_core::runtime_event::RuntimeApprovalOption {
-                                value: "2".into(),
-                                label: format!("Always allow '{tool_name}' in this chat"),
-                                kind: microclaw_core::runtime_event::RuntimeApprovalOptionKind::Secondary,
-                                decision: microclaw_core::runtime_event::RuntimeApprovalDecision::Approve,
-                            },
-                            microclaw_core::runtime_event::RuntimeApprovalOption {
-                                value: "3".into(),
-                                label: "Deny".into(),
-                                kind: microclaw_core::runtime_event::RuntimeApprovalOptionKind::Danger,
-                                decision: microclaw_core::runtime_event::RuntimeApprovalDecision::Deny,
-                            },
-                        ],
+                        options: approval_options(&tool_name),
                         advisory: advisory.clone(),
                     });
                     let _ = tx.send(AgentEvent::FinalResponse { text: text.clone() });
@@ -3947,6 +4276,25 @@ pub fn build_turn_context(ctx: &TurnContext, configured_timezone: &str) -> Strin
 /// therefore a stable, cacheable prefix, tool-loop iterations within the turn
 /// only append after it, and no `system` role ever enters `messages`, which
 /// the Anthropic Messages API rejects.
+/// Append `line` to the last message of a request (never persisted).
+fn with_budget_line(mut messages: Vec<Message>, line: Option<&str>) -> Vec<Message> {
+    let Some(line) = line else {
+        return messages;
+    };
+    if let Some(last) = messages.last_mut().filter(|m| m.role == "user") {
+        match &mut last.content {
+            MessageContent::Text(text) => {
+                text.push('\n');
+                text.push_str(line);
+            }
+            MessageContent::Blocks(blocks) => blocks.push(ContentBlock::Text {
+                text: line.to_string(),
+            }),
+        }
+    }
+    messages
+}
+
 pub fn attach_turn_context(messages: &[Message], block: &str) -> Vec<Message> {
     let mut out = messages.to_vec();
     if block.trim().is_empty() {
@@ -4254,152 +4602,178 @@ fn safe_compact_split(messages: &[Message], keep_recent: usize) -> usize {
     0
 }
 
-async fn compact_messages(
+/// How a compaction should run.
+#[derive(Debug, Clone, Default)]
+pub struct CompactOptions {
+    /// Messages kept verbatim when `compact_keep_recent_tokens` is 0.
+    pub keep_recent: usize,
+    /// What the summary should focus on (`/compact <focus>`).
+    pub focus: Option<String>,
+    /// Summarize even when clearing old tool outputs alone would be enough.
+    pub force_summary: bool,
+    /// Stop after pruning when the estimate falls to this many tokens.
+    pub target_tokens: Option<usize>,
+}
+
+/// Result of [`compact_conversation`].
+#[derive(Debug, Clone)]
+pub struct CompactionOutcome {
+    pub messages: Vec<Message>,
+    /// `none`, `pruned`, `summarized` or `fallback`.
+    pub method: &'static str,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub duration_ms: u64,
+}
+
+impl CompactionOutcome {
+    pub fn changed(&self) -> bool {
+        self.method != "none"
+    }
+
+    fn event(&self, trigger: &str, messages_before: usize) -> AgentEvent {
+        AgentEvent::ContextCompacted {
+            method: self.method.to_string(),
+            trigger: trigger.to_string(),
+            tokens_before: self.tokens_before as u64,
+            tokens_after: self.tokens_after as u64,
+            messages_before,
+            messages_after: self.messages.len(),
+            duration_ms: self.duration_ms,
+        }
+    }
+}
+
+pub(crate) async fn compact_messages(
     state: &AppState,
     caller_channel: &str,
     chat_id: i64,
     messages: &[Message],
     keep_recent: usize,
 ) -> Vec<Message> {
-    let total = messages.len();
-    if total <= keep_recent {
-        return messages.to_vec();
-    }
-
-    let split_at = safe_compact_split(messages, keep_recent);
-    if split_at == 0 {
-        return messages.to_vec();
-    }
-    let old_messages = &messages[..split_at];
-    let recent_messages = &messages[split_at..];
-
-    // Build text representation of old messages
-    let mut summary_input = String::new();
-    for msg in old_messages {
-        let role = &msg.role;
-        let text = message_to_text(msg);
-        summary_input.push_str(&format!("[{role}]: {text}\n\n"));
-    }
-
-    // Truncate if very long
-    if summary_input.len() > 20000 {
-        let cutoff = floor_char_boundary(&summary_input, 20000);
-        summary_input.truncate(cutoff);
-        summary_input.push_str("\n... (truncated)");
-    }
-
-    let summarize_prompt = "Summarize the following conversation concisely, preserving key facts, decisions, tool results, and context needed to continue the conversation. Be brief but thorough.";
-
-    let summarize_messages = vec![Message {
-        role: "user".into(),
-        content: MessageContent::Text(format!("{summarize_prompt}\n\n---\n\n{summary_input}")),
-    }];
-    let (effective_profile, effective_model, _session_settings) =
-        resolve_effective_provider_and_model(state, caller_channel, chat_id).await;
-    // Compaction is an ancillary task, so allow a (typically cheaper) auxiliary
-    // model to handle it. The aux model runs on the same provider profile as the
-    // main model; only the model name is swapped. Falls back to the main model.
-    let compaction_model = state
-        .config
-        .aux_models
-        .compaction_model(&effective_model)
-        .to_string();
-    if compaction_model != effective_model {
-        tracing::debug!(
-            chat_id,
-            main_model = %effective_model,
-            aux_model = %compaction_model,
-            "using auxiliary model for compaction"
-        );
-    }
-    let scoped_provider = if effective_profile.alias != state.config.llm_provider {
-        Some(crate::llm::create_provider(&build_provider_runtime_config(
-            state,
-            &effective_profile,
-            &compaction_model,
-        )))
-    } else {
-        None
-    };
-
-    let timeout_secs = state.config.compaction_timeout_secs;
-    let summary = match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
-        if let Some(provider) = scoped_provider.as_ref() {
-            provider
-                .send_message_with_model(
-                    "You are a helpful summarizer.",
-                    summarize_messages,
-                    None,
-                    Some(&compaction_model),
-                )
-                .await
-        } else {
-            state
-                .llm
-                .send_message_with_model(
-                    "You are a helpful summarizer.",
-                    summarize_messages,
-                    None,
-                    Some(&compaction_model),
-                )
-                .await
-        }
-    })
+    compact_conversation(
+        state,
+        caller_channel,
+        chat_id,
+        messages,
+        CompactOptions {
+            keep_recent,
+            ..Default::default()
+        },
+    )
     .await
-    {
-        Ok(Ok(response)) => {
-            if let Some(usage) = &response.usage {
-                let channel = caller_channel.to_string();
-                let provider = state.config.llm_provider.clone();
-                let model = compaction_model.clone();
-                let input_tokens = i64::from(usage.input_tokens);
-                let output_tokens = i64::from(usage.output_tokens);
-                let _ = call_blocking(state.db.clone(), move |db| {
-                    db.log_llm_usage(
-                        chat_id,
-                        &channel,
-                        &provider,
-                        &model,
-                        input_tokens,
-                        output_tokens,
-                        "compaction",
-                    )
-                    .map(|_| ())
-                })
-                .await;
-            }
-            response
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    ResponseContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("")
-        }
-        Ok(Err(e)) => {
-            tracing::warn!("Compaction summarization failed: {e}, falling back to truncation");
-            return recent_messages.to_vec();
-        }
-        Err(_) => {
-            tracing::warn!(
-                "Compaction summarization timed out after {timeout_secs}s, falling back to truncation"
-            );
-            return recent_messages.to_vec();
+    .messages
+}
+
+/// Reduce a conversation: clear older tool outputs first, then (if still
+/// needed) replace older history with a structured, incremental summary.
+/// A summarizer failure degrades to a mechanical digest; history is never
+/// silently dropped.
+pub async fn compact_conversation(
+    state: &AppState,
+    caller_channel: &str,
+    chat_id: i64,
+    messages: &[Message],
+    options: CompactOptions,
+) -> CompactionOutcome {
+    use crate::context_window as cw;
+    let started = std::time::Instant::now();
+    let tokens_before = cw::estimate_messages_tokens(messages);
+    let finish = |messages: Vec<Message>, method: &'static str| {
+        let tokens_after = cw::estimate_messages_tokens(&messages);
+        CompactionOutcome {
+            messages,
+            method,
+            tokens_before,
+            tokens_after,
+            duration_ms: started.elapsed().as_millis() as u64,
         }
     };
+
+    let mut working = messages.to_vec();
+    let pruned = cw::prune_tool_results(
+        &mut working,
+        state.config.prune_protect_tokens,
+        state.config.prune_minimum_tokens,
+    );
+    if pruned.results_cleared > 0 && !options.force_summary {
+        if let Some(target) = options.target_tokens {
+            if cw::estimate_messages_tokens(&working) <= target {
+                return finish(working, "pruned");
+            }
+        }
+    }
+    let unchanged_method = if pruned.results_cleared > 0 {
+        "pruned"
+    } else {
+        "none"
+    };
+
+    let split_at = if state.config.compact_keep_recent_tokens > 0 {
+        cw::token_split(
+            &working,
+            cw::keep_recent_budget(
+                state.config.compact_keep_recent_tokens,
+                options.target_tokens,
+            ),
+        )
+    } else if working.len() > options.keep_recent {
+        safe_compact_split(&working, options.keep_recent)
+    } else {
+        0
+    };
+    if split_at == 0 {
+        return finish(working, unchanged_method);
+    }
+    let old_messages = &working[..split_at];
+    let recent_messages = &working[split_at..];
+
+    let previous = cw::previous_summary(old_messages);
+    let transcript = cw::render_for_summary(old_messages);
+    let mut chunks = cw::chunk_text(&transcript, 60_000);
+    const MAX_CHUNKS: usize = 8;
+    if chunks.len() > MAX_CHUNKS {
+        let skipped = chunks.len() - MAX_CHUNKS;
+        chunks.drain(..skipped);
+        if let Some(first) = chunks.first_mut() {
+            first.insert_str(
+                0,
+                "[Older history omitted from this summary pass; it is archived.]\n",
+            );
+        }
+    }
+
+    let mut summary = previous.clone();
+    let mut method = "summarized";
+    for chunk in &chunks {
+        let request = cw::summary_request(
+            summary.as_deref(),
+            chunk,
+            options.focus.as_deref(),
+            state.config.compact_instructions.as_deref(),
+        );
+        match summarize_once(state, caller_channel, chat_id, request).await {
+            Ok(text) if !text.trim().is_empty() => summary = Some(text),
+            Ok(_) | Err(_) => {
+                summary = Some(cw::fallback_summary(old_messages));
+                method = "fallback";
+                break;
+            }
+        }
+    }
+    let summary = summary.unwrap_or_else(|| cw::fallback_summary(old_messages));
 
     // Build compacted message list: summary context + recent messages
     let mut compacted = vec![
         Message {
             role: "user".into(),
-            content: MessageContent::Text(format!("[Conversation Summary]\n{summary}")),
+            content: MessageContent::Text(cw::summary_message_text(&summary, old_messages)),
         },
         Message {
             role: "assistant".into(),
             content: MessageContent::Text(
-                "Understood, I have the conversation context. How can I help?".into(),
+                "Understood. I have the summary of the earlier work and will continue from it."
+                    .into(),
             ),
         },
     ];
@@ -4427,7 +4801,96 @@ async fn compact_messages(
         }
     }
 
-    compacted
+    finish(compacted, method)
+}
+
+/// One summarizer call on the (optionally auxiliary) compaction model.
+pub(crate) async fn summarize_once(
+    state: &AppState,
+    caller_channel: &str,
+    chat_id: i64,
+    request: String,
+) -> anyhow::Result<String> {
+    let summarize_messages = vec![Message {
+        role: "user".into(),
+        content: MessageContent::Text(request),
+    }];
+    let (effective_profile, effective_model, _session_settings) =
+        resolve_effective_provider_and_model(state, caller_channel, chat_id).await;
+    // Compaction is an ancillary task, so allow a (typically cheaper) auxiliary
+    // model to handle it. The aux model runs on the same provider profile as the
+    // main model; only the model name is swapped. Falls back to the main model.
+    let compaction_model = state
+        .config
+        .aux_models
+        .compaction_model(&effective_model)
+        .to_string();
+    let scoped_provider = if effective_profile.alias != state.config.llm_provider {
+        Some(crate::llm::create_provider(&build_provider_runtime_config(
+            state,
+            &effective_profile,
+            &compaction_model,
+        )))
+    } else {
+        None
+    };
+    let system = crate::context_window::SUMMARY_SYSTEM_PROMPT;
+    let timeout_secs = state.config.compaction_timeout_secs;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+        if let Some(provider) = scoped_provider.as_ref() {
+            provider
+                .send_message_with_model(system, summarize_messages, None, Some(&compaction_model))
+                .await
+        } else {
+            state
+                .llm
+                .send_message_with_model(system, summarize_messages, None, Some(&compaction_model))
+                .await
+        }
+    })
+    .await;
+    let response = match response {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            tracing::warn!("Compaction summarization failed: {e}; using a mechanical digest");
+            anyhow::bail!("summarization failed: {e}");
+        }
+        Err(_) => {
+            tracing::warn!(
+                "Compaction summarization timed out after {timeout_secs}s; using a mechanical digest"
+            );
+            anyhow::bail!("summarization timed out");
+        }
+    };
+    if let Some(usage) = &response.usage {
+        let channel = caller_channel.to_string();
+        let provider = state.config.llm_provider.clone();
+        let model = compaction_model.clone();
+        let input_tokens = i64::from(usage.input_tokens);
+        let output_tokens = i64::from(usage.output_tokens);
+        let _ = call_blocking(state.db.clone(), move |db| {
+            db.log_llm_usage(
+                chat_id,
+                &channel,
+                &provider,
+                &model,
+                input_tokens,
+                output_tokens,
+                "compaction",
+            )
+            .map(|_| ())
+        })
+        .await;
+    }
+    Ok(response
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ResponseContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(""))
 }
 
 #[cfg(test)]
@@ -6633,6 +7096,25 @@ mod tests {
         assert!(approves("Go ahead and run it"));
         assert!(!approves("不要执行"));
         assert!(!approves("not approve this command"));
+    }
+
+    #[test]
+    fn approval_replies_are_rewritten_into_explicit_instructions() {
+        use super::{
+            approval_denied_instruction, approval_granted_instruction, is_bare_denial,
+            ApprovalReply,
+        };
+        let once = approval_granted_instruction("bash", ApprovalReply::ApproveOnce);
+        assert!(once.starts_with("[approval_granted]"), "{once}");
+        assert!(once.contains("`bash`") && !once.contains("rest of this chat"));
+        let always = approval_granted_instruction("bash", ApprovalReply::ApproveAlways);
+        assert!(always.contains("rest of this chat"), "{always}");
+        assert!(approval_denied_instruction("bash").starts_with("[approval_denied]"));
+        assert!(is_bare_denial(
+            "<user_message sender=\"code\">3</user_message>"
+        ));
+        assert!(is_bare_denial(" 3 "));
+        assert!(!is_bare_denial("use 3 threads"));
     }
 
     #[test]

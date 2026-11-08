@@ -85,15 +85,17 @@ timezone: "UTC"
 # Web-search backend used by the `web_search` and `deep_research` tools.
 # Defaults to DuckDuckGo (no API key). A backend selected without its
 # credentials/endpoint transparently degrades to DuckDuckGo instead of failing.
-#   backend: duckduckgo | searxng | brave | tavily
+#   backend: duckduckgo | searxng | brave | tavily | keenable
 #   searxng_base_url: self-hosted SearXNG instance (great on a $5 VPS; no key)
 #   brave_api_key / tavily_api_key: API keys for the hosted providers
+#   keenable_api_key: optional; Keenable also works key-free (rate-limited)
 #   max_results: results per query (default 8, capped at 20)
 # web_search:
 #   backend: searxng
 #   searxng_base_url: "http://127.0.0.1:8888"
 #   brave_api_key: ""
 #   tavily_api_key: ""
+#   keenable_api_key: ""
 #   max_results: 8
 
 # Outbound guardrail — scans delivered bot messages for credential-like strings
@@ -107,14 +109,19 @@ timezone: "UTC"
 # Pre-tool-call policy — a hard gate evaluated before every tool call.
 # Off by default (no behavior change). `warn` executes the call but seals a
 # violation entry into the tamper-evident audit log; `block` short-circuits
-# the call with an error tool_result and audits it. `allow_tools` wins over
-# `deny_tools`/`max_risk`. `max_risk` denies tools above the given built-in
-# risk tier (low < medium < high); an invalid value fails closed.
+# the call with an error tool_result and audits it. Each rule only removes
+# tools: `deny_tools` always blocks (and wins over `allow_tools`);
+# `allow_tools`, when non-empty, is an allowlist and every unlisted tool is
+# blocked; `max_risk` denies tools above the given built-in risk tier
+# (low < medium < high) even when they are allow-listed. All lists accept
+# `*` and trailing wildcards (`mcp_*`). Tools the policy blocks are also
+# left out of the catalog sent to the model. `microclaw doctor` and
+# `microclaw config check` warn when `mode` is on but no rule is set.
 # tool_policy:
 #   mode: block
 #   deny_tools: [bash]
 #   max_risk: medium
-#   allow_tools: []
+#   allow_tools: []            # e.g. [read_file, grep, glob, web_*]
 #   grants_mode: block
 #   control_chat_bypass: true
 #   grants:
@@ -155,7 +162,7 @@ timezone: "UTC"
 # voice_transcription_command: "whisper-mlx --file {file}"  # Command template for local transcription
                                                                # Use {file} placeholder for the audio file path
 
-# Session management
+# Session management (max_session_messages: 0 compacts by tokens only)
 max_session_messages: 40
 compact_keep_recent: 20
 
@@ -174,11 +181,24 @@ compact_keep_recent: 20
 # sandbox or OS-level permissions as well.
 # allow_governance_file_writes: false
 
-# Context-pressure compaction: compact the session mid-turn once a request
-# consumes this share of the model's context window (0 disables; the
-# compact-and-retry on provider "context length exceeded" errors always applies).
+# Context management. Before every model call the conversation is measured
+# against the model's context window (known models are looked up by name;
+# model_context_window / model_context_windows override it). Above
+# context_pressure_compact_pct (at most 90) of the usable window, older tool
+# outputs are cleared first (the newest prune_protect_tokens stay; only when
+# at least prune_minimum_tokens are freed), then older history is replaced by
+# a structured summary that keeps the user's own words and the files changed.
+# If the summarizer fails, a mechanical digest is kept instead; nothing is
+# dropped silently. "context length exceeded" errors compact and retry once.
 # model_context_window: 200000
-# context_pressure_compact_pct: 85
+# model_context_windows:
+#   my-local-model: 32768
+# context_pressure_compact_pct: 80
+# auto_compact: true
+# prune_protect_tokens: 40000
+# prune_minimum_tokens: 20000
+# compact_keep_recent_tokens: 0   # >0 keeps ~this many tokens verbatim instead of compact_keep_recent messages
+# compact_instructions: "Keep API names and open TODOs."
 
 # Post-edit self-recheck (off by default): after a turn that ran
 # edit_file/write_file, one extra review pass runs before the reply is final.
@@ -402,6 +422,17 @@ web_session_idle_ttl_seconds: 300
 #   # List only exact variable names a reviewed sandboxed workload requires.
 #   credential_env_allowlist: []
 #   # mount_allowlist_path: "~/.microclaw/sandbox-mount-allowlist.txt"
+#
+# Lighter alternative without containers: the OS sandbox (bubblewrap on Linux,
+# Seatbelt on macOS). Commands keep the host toolchain but write only the
+# working directory, the temp directory and common tool caches, and cannot
+# read ~/.ssh, ~/.aws, ~/.microclaw and similar credential directories.
+# sandbox:
+#   mode: "all"
+#   backend: "local"
+#   no_network: false
+#   require_runtime: false
+#   writable_roots: []             # extra writable directories, e.g. ["~/.m2"]
 
 # Concurrent sub-agents (the "specialist team" that runs tasks in the background).
 # All fields are optional and shown with their defaults.

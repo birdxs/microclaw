@@ -21,6 +21,11 @@ fi
 
 release_version="${release_tag#v}"
 expected=(
+  "mccode-${release_version}-aarch64-apple-darwin.tar.gz"
+  "mccode-${release_version}-aarch64-linux-gnu.tar.gz"
+  "mccode-${release_version}-x86_64-apple-darwin.tar.gz"
+  "mccode-${release_version}-x86_64-linux-gnu.tar.gz"
+  "mccode-${release_version}-x86_64-windows-msvc.zip"
   "microclaw-${release_version}-aarch64-apple-darwin.tar.gz"
   "microclaw-${release_version}-aarch64-linux-gnu.tar.gz"
   "microclaw-${release_version}-x86_64-apple-darwin.tar.gz"
@@ -31,9 +36,6 @@ expected=(
   "microclaw-full-${release_version}-x86_64-apple-darwin.tar.gz"
   "microclaw-full-${release_version}-x86_64-linux-gnu.tar.gz"
   "microclaw-full-${release_version}-x86_64-windows-msvc.zip"
-  "microclaw-work-${release_version}-aarch64-linux-gnu.tar.gz"
-  "microclaw-work-${release_version}-x86_64-linux-gnu.tar.gz"
-  "microclaw-work-${release_version}-x86_64-windows-msvc.zip"
   "reliability-scorecard-${release_tag}.json"
   "reliability-scorecard-${release_tag}.md"
 )
@@ -55,12 +57,6 @@ while IFS= read -r asset; do
       break
     fi
   done
-
-  # A signed/notarized Apple Silicon Work DMG can be uploaded separately and
-  # folded into the release when it exists.
-  if [[ "$asset" == "microclaw-work-${release_version}-arm64-macos.dmg" ]]; then
-    allowed=1
-  fi
 
   if [[ "$allowed" -ne 1 ]]; then
     echo "unexpected release artifact: ${asset}" >&2

@@ -23,7 +23,6 @@ const sidebars = {
         'overview',
         'quickstart',
         'installation',
-        'work',
         {
           type: 'category',
           label: 'Channel Setup',
@@ -41,6 +40,12 @@ const sidebars = {
         'acp',
         'permissions',
       ],
+    },
+    {
+      type: 'category',
+      label: 'MicroClaw Code',
+      link: {type: 'doc', id: 'code'},
+      items: ['code-editors', 'code-usage', 'code-settings', 'code-remote'],
     },
     {
       type: 'category',

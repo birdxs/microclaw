@@ -104,6 +104,9 @@ pub fn tool_risk(name: &str) -> ToolRisk {
         "bash" => ToolRisk::High,
         "write_file"
         | "edit_file"
+        | "apply_patch"
+        | "bash_kill"
+        | "bash_input"
         | "write_memory"
         | "a2a_send"
         | "send_message"
@@ -135,6 +138,35 @@ pub enum ToolConcurrencyClass {
     Exclusive,
 }
 
+/// Tools offered to an Agent Profile with `ToolPolicy::WorkspaceWrite`: everything
+/// read-only plus the tools that change files or run commands in the workspace,
+/// planning helpers and operator-configured MCP tools. Tools that reach outside
+/// the workspace (channel delivery, scheduling, A2A, media generation, skill and
+/// memory management) are excluded.
+pub fn is_workspace_tool(name: &str) -> bool {
+    tool_concurrency_class(name) == ToolConcurrencyClass::ReadOnly
+        || name.starts_with("mcp_")
+        || name.starts_with("subagents_")
+        || matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "apply_patch"
+                | "bash"
+                | "bash_kill"
+                | "bash_input"
+                | "todo_write"
+                | "clarify"
+                | "activate_skill"
+                | "report_progress"
+                | "sessions_spawn"
+                | "session_search"
+                | "osv_check"
+                | "describe_image"
+                | "consult_specialist"
+        )
+}
+
 /// Returns the concurrency class for a built-in tool.
 /// MCP tools (prefixed with `mcp_`) default to `SideEffect`.
 /// Callers may override via `tool_concurrency_overrides` config.
@@ -163,6 +195,8 @@ pub fn tool_concurrency_class(name: &str) -> ToolConcurrencyClass {
         | "subagents_focused"
         | "subagents_log"
         | "browser"
+        | "bash_output"
+        | "explore"
         | "fetch_artifact" => ToolConcurrencyClass::ReadOnly,
         // Exclusive tools: must run alone
         "bash" | "activate_skill" | "sessions_spawn" => ToolConcurrencyClass::Exclusive,
@@ -171,6 +205,8 @@ pub fn tool_concurrency_class(name: &str) -> ToolConcurrencyClass {
         // All other tools with side effects
         "write_file"
         | "edit_file"
+        | "apply_patch"
+        | "bash_input"
         | "write_memory"
         | "send_message"
         | "a2a_send"
@@ -207,7 +243,7 @@ pub fn parse_concurrency_class(s: &str) -> Option<ToolConcurrencyClass> {
 pub fn tool_execution_policy(name: &str) -> ToolExecutionPolicy {
     match name {
         "bash" => ToolExecutionPolicy::Dual,
-        "write_file" | "edit_file" => ToolExecutionPolicy::HostOnly,
+        "write_file" | "edit_file" | "apply_patch" => ToolExecutionPolicy::HostOnly,
         _ => ToolExecutionPolicy::HostOnly,
     }
 }
@@ -409,9 +445,39 @@ pub fn resolve_tool_working_dir(
     resolved
 }
 
+/// Which callers must get a human's approval before a high-risk tool runs.
+/// Built from `approval_channels` in the configuration; control chats always
+/// need approval. This is the only place that decides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPolicy {
+    channels: Vec<String>,
+}
+
+impl Default for ApprovalPolicy {
+    fn default() -> Self {
+        Self::new(["web", "code"])
+    }
+}
+
+impl ApprovalPolicy {
+    pub fn new<I, S>(channels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            channels: channels.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    pub fn requires_approval(&self, risk: ToolRisk, auth: &ToolAuthContext) -> bool {
+        risk == ToolRisk::High
+            && (auth.is_control_chat() || self.channels.contains(&auth.caller_channel))
+    }
+}
+
 fn requires_high_risk_approval(risk: ToolRisk, auth: &ToolAuthContext) -> bool {
-    risk == ToolRisk::High
-        && (auth.caller_channel == "web" || auth.caller_channel == "work" || auth.is_control_chat())
+    ApprovalPolicy::default().requires_approval(risk, auth)
 }
 
 /// Input marker injected after explicit operator approval so a high-risk
@@ -440,7 +506,29 @@ pub fn require_high_risk_approval_with_risk(
     if !requires_high_risk_approval(risk, auth) {
         return None;
     }
+    approval_gate(name, risk, auth, input)
+}
 
+/// Like [`require_high_risk_approval_with_risk`] with an explicit policy.
+pub fn require_high_risk_approval_with_policy(
+    policy: &ApprovalPolicy,
+    name: &str,
+    risk: ToolRisk,
+    auth: &ToolAuthContext,
+    input: &serde_json::Value,
+) -> Option<ToolResult> {
+    if !policy.requires_approval(risk, auth) {
+        return None;
+    }
+    approval_gate(name, risk, auth, input)
+}
+
+fn approval_gate(
+    name: &str,
+    risk: ToolRisk,
+    auth: &ToolAuthContext,
+    input: &serde_json::Value,
+) -> Option<ToolResult> {
     let approved = input
         .get(HIGH_RISK_APPROVED_KEY)
         .and_then(|v| v.as_bool())
@@ -477,6 +565,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_tool_set_keeps_coding_tools_and_drops_outbound_ones() {
+        for name in [
+            "read_file",
+            "grep",
+            "glob",
+            "edit_file",
+            "apply_patch",
+            "write_file",
+            "bash",
+            "bash_output",
+            "bash_kill",
+            "todo_write",
+            "mcp_github_search",
+            "subagents_list",
+        ] {
+            assert!(is_workspace_tool(name), "{name} should be a workspace tool");
+        }
+        for name in [
+            "send_message",
+            "schedule_task",
+            "a2a_send",
+            "generate_image",
+            "write_memory",
+            "sync_skills",
+            "text_to_speech",
+        ] {
+            assert!(
+                !is_workspace_tool(name),
+                "{name} should not be a workspace tool"
+            );
+        }
+    }
+
+    #[test]
     fn test_tool_execution_policy_levels() {
         assert_eq!(tool_execution_policy("bash"), ToolExecutionPolicy::Dual);
         assert_eq!(
@@ -496,6 +618,25 @@ mod tests {
     }
 
     #[test]
+    fn approval_policy_follows_configured_channels() {
+        let auth = |channel: &str| ToolAuthContext {
+            caller_channel: channel.into(),
+            caller_chat_id: 42,
+            principal: "main".into(),
+            control_chat_ids: Vec::new(),
+            env_files: Vec::new(),
+        };
+        let policy = ApprovalPolicy::new(["discord"]);
+        assert!(policy.requires_approval(ToolRisk::High, &auth("discord")));
+        assert!(!policy.requires_approval(ToolRisk::High, &auth("code")));
+        assert!(!policy.requires_approval(ToolRisk::Medium, &auth("discord")));
+        let mut control = auth("telegram");
+        control.control_chat_ids = vec![control.caller_chat_id];
+        assert!(policy.requires_approval(ToolRisk::High, &control));
+        assert!(ApprovalPolicy::default().requires_approval(ToolRisk::High, &auth("web")));
+    }
+
+    #[test]
     fn work_requires_high_risk_approval_but_cli_headless_remains_noninteractive() {
         let auth = |channel: &str| ToolAuthContext {
             caller_channel: channel.into(),
@@ -505,7 +646,7 @@ mod tests {
             env_files: Vec::new(),
         };
 
-        assert!(require_high_risk_approval("bash", &auth("work"), &json!({})).is_some());
+        assert!(require_high_risk_approval("bash", &auth("code"), &json!({})).is_some());
         assert!(require_high_risk_approval("bash", &auth("headless"), &json!({})).is_none());
     }
 }

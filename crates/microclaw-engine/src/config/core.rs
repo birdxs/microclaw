@@ -197,6 +197,10 @@ pub struct Config {
     /// no effect on OpenAI-compatible providers. Default: true.
     #[serde(default = "default_anthropic_prompt_cache_enabled")]
     pub anthropic_prompt_cache_enabled: bool,
+    /// Let Anthropic clear old tool results on the server (context editing,
+    /// beta) in addition to MicroClaw's own compaction. Default: false.
+    #[serde(default)]
+    pub anthropic_context_editing: bool,
     /// Cache TTL for Anthropic prompt cache. "5m" (default) or "1h".
     /// "1h" requires extended-cache opt-in on the API key.
     #[serde(default = "default_anthropic_prompt_cache_ttl")]
@@ -253,6 +257,52 @@ pub struct Config {
     /// overflow-error retry still applies). Default: 85.
     #[serde(default = "default_context_pressure_compact_pct")]
     pub context_pressure_compact_pct: usize,
+    /// Per-model context windows (tokens), overriding `model_context_window`
+    /// and the built-in model table, e.g. `{"my-local-model": 32768}`.
+    #[serde(default)]
+    pub model_context_windows: HashMap<String, usize>,
+    /// Compact automatically when the conversation approaches the model's
+    /// context window (`context_pressure_compact_pct`, at most 90%). Manual
+    /// compaction keeps working when this is off. Default: true.
+    #[serde(default = "default_true")]
+    pub auto_compact: bool,
+    /// Before summarizing, older tool outputs are cleared; the most recent
+    /// this many tokens of tool output are always kept. Default: 40000.
+    #[serde(default = "default_prune_protect_tokens")]
+    pub prune_protect_tokens: usize,
+    /// Clear older tool outputs only when that frees at least this many
+    /// tokens (smaller savings are not worth invalidating the prompt cache).
+    /// Default: 20000.
+    #[serde(default = "default_prune_minimum_tokens")]
+    pub prune_minimum_tokens: usize,
+    /// Keep roughly the last this many tokens of conversation verbatim when
+    /// summarizing. 0 keeps the last `compact_keep_recent` messages instead.
+    /// Default: 0.
+    #[serde(default)]
+    pub compact_keep_recent_tokens: usize,
+    /// Extra instructions for compaction summaries (what to preserve).
+    #[serde(default)]
+    pub compact_instructions: Option<String>,
+    /// Directory of project agent definitions (`<name>.md`) offered to the
+    /// `explore` tool. Set by embedders for trusted workspaces.
+    #[serde(default)]
+    pub project_agents_dir: Option<String>,
+    /// Embedder-supplied gate consulted before every tool call (permission
+    /// rules, user hooks). Never read from or written to the file.
+    #[serde(skip)]
+    pub tool_gate: crate::tool_gate::ToolGateHandle,
+    /// Offer the model the context tools `context_note` and
+    /// `rewind_context`. Default: false.
+    #[serde(default)]
+    pub context_tools: bool,
+    /// Tell the model how full its context is on every request. Default:
+    /// false (on in coding workspaces).
+    #[serde(default)]
+    pub context_budget_hint: bool,
+    /// Offer the read-only `explore` helper. Default: false (on in coding
+    /// workspaces).
+    #[serde(default)]
+    pub explore_tool: bool,
     /// Opt-in post-edit quality pass: after a turn that ran edit_file /
     /// write_file, one extra review iteration runs before the reply is
     /// finalized.
@@ -334,6 +384,15 @@ pub struct Config {
     pub working_dir_isolation: WorkingDirIsolation,
     #[serde(default = "default_high_risk_tool_user_confirmation_required")]
     pub high_risk_tool_user_confirmation_required: bool,
+    /// Caller channels whose high-risk tool calls (shell commands) need an
+    /// explicit human approval. Control chats always do. Default:
+    /// `["web", "code"]` — the interactive operator surfaces.
+    #[serde(default = "default_approval_channels")]
+    pub approval_channels: Vec<String>,
+    /// Caller channels whose sub-agents may only use read-only tools, so
+    /// workspace writes stay with the main agent. Default: `["code"]`.
+    #[serde(default = "default_read_only_subagent_channels")]
+    pub read_only_subagent_channels: Vec<String>,
     /// Regex patterns that always require operator approval before bash will
     /// run, even in non-control chats. Extends the per-chat risk policy with
     /// command-content inspection so destructive shell snippets cannot slip
@@ -383,7 +442,7 @@ pub struct Config {
     pub web_fetch_validation: WebContentValidationConfig,
     #[serde(default)]
     pub web_fetch_url_validation: WebFetchUrlValidationConfig,
-    /// Pluggable web-search backend (duckduckgo | searxng | brave | tavily).
+    /// Pluggable web-search backend (duckduckgo | searxng | brave | tavily | keenable).
     /// Defaults to DuckDuckGo, preserving historical behavior.
     #[serde(default)]
     pub web_search: SearchProviderConfig,
@@ -990,6 +1049,7 @@ impl Config {
             tool_repeat_window: 10,
             tool_repeat_limit: 3,
             anthropic_prompt_cache_enabled: true,
+            anthropic_context_editing: false,
             anthropic_prompt_cache_ttl: "5m".into(),
             checkpoints_enabled: false,
             skill_archive_after_days: 30,
@@ -1000,6 +1060,8 @@ impl Config {
             working_dir: default_working_dir(),
             working_dir_isolation: WorkingDirIsolation::Chat,
             high_risk_tool_user_confirmation_required: true,
+            approval_channels: default_approval_channels(),
+            read_only_subagent_channels: default_read_only_subagent_channels(),
             bash_dangerous_patterns: default_bash_dangerous_patterns(),
             rtk: RtkConfig::default(),
             sandbox: SandboxConfig::default(),
@@ -1014,6 +1076,17 @@ impl Config {
             allow_governance_file_writes: false,
             model_context_window: default_model_context_window(),
             context_pressure_compact_pct: default_context_pressure_compact_pct(),
+            model_context_windows: HashMap::new(),
+            auto_compact: true,
+            prune_protect_tokens: default_prune_protect_tokens(),
+            prune_minimum_tokens: default_prune_minimum_tokens(),
+            compact_keep_recent_tokens: 0,
+            compact_instructions: None,
+            project_agents_dir: None,
+            tool_gate: Default::default(),
+            context_tools: false,
+            context_budget_hint: false,
+            explore_tool: false,
             self_recheck: SelfRecheckConfig::default(),
             compact_keep_recent: 20,
             default_tool_timeout_secs: default_tool_timeout_secs(),
@@ -1286,7 +1359,7 @@ impl Config {
     ///
     /// All provider, tool, path, and security validation is retained. Only the
     /// Server requirement that at least one delivery channel be enabled is
-    /// waived, because Work and other headless callers deliver results through
+    /// waived, because MicroClaw Code and other headless callers deliver results through
     /// their own application boundary.
     pub fn load_from_path_for_headless(path: &Path) -> Result<Self, MicroClawError> {
         Self::load_from_path_inner(path, true)
@@ -1349,6 +1422,12 @@ impl Config {
             config.web_enabled = true;
         }
         config.post_deserialize()?;
+        if crate::tool_guardrails::global_policy_has_no_rules(&config.tool_policy) {
+            tracing::warn!(
+                "tool_policy.mode is on but allow_tools, deny_tools and max_risk are all empty: \
+                 every tool is still permitted. Add an allowlist, a deny list or a max_risk ceiling."
+            );
+        }
         if synthesized_channel {
             config.web_enabled = false;
             config.channels.remove("web");
@@ -2276,6 +2355,16 @@ pub fn check_config_content(path_str: &str, content: &str) -> ConfigCheckReport 
             // Covers value validation including the "no channel enabled" case.
             Err(e) => report.errors.push(e.to_string()),
             Ok(()) => {
+                if crate::tool_guardrails::global_policy_has_no_rules(&config.tool_policy) {
+                    report.warnings.push(format!(
+                        "tool_policy.mode is `{}` but allow_tools, deny_tools and max_risk are all \
+                         empty, so every tool is still permitted. Add an allowlist, a deny list \
+                         or a max_risk ceiling.",
+                        serde_yaml::to_string(&config.tool_policy.mode)
+                            .unwrap_or_default()
+                            .trim()
+                    ));
+                }
                 let (enabled, disabled) = config.channel_status();
                 report.summary = Some((
                     enabled,
@@ -2530,6 +2619,35 @@ mod tests {
             "expected did-you-mean on enum typo, got: {:?}",
             report.errors
         );
+    }
+
+    #[test]
+    fn config_check_warns_when_tool_policy_has_no_rules() {
+        let report = check_config_content("t.yaml", "api_key: key\ntool_policy:\n  mode: block\n");
+        assert!(report.ok(), "errors: {:?}", report.errors);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("tool_policy.mode is `block`")
+                    && w.contains("every tool is still permitted")),
+            "expected empty-policy warning, got: {:?}",
+            report.warnings
+        );
+
+        // Any rule silences it.
+        let report = check_config_content(
+            "t.yaml",
+            "api_key: key\ntool_policy:\n  mode: block\n  allow_tools: [read_file]\n",
+        );
+        assert!(report.ok(), "errors: {:?}", report.errors);
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("tool_policy")),
+            "unexpected warning: {:?}",
+            report.warnings
+        );
+        let report = check_config_content("t.yaml", "api_key: key\n");
+        assert!(!report.warnings.iter().any(|w| w.contains("tool_policy")));
     }
 
     #[test]

@@ -10,6 +10,11 @@ on:
         description: 'Existing release tag to build/upload assets for (e.g. v0.0.36)'
         required: true
         type: string
+      dry_run:
+        description: 'Only build and check the binaries; publish nothing'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -136,7 +141,10 @@ jobs:
         flavor: [default, full]
         target:
           - label: linux-x86_64
-            os: ubuntu-latest
+            # Pinned: the binaries link against the runner's glibc, and the
+            # documented floor is glibc 2.39 (Ubuntu 24.04). ubuntu-latest
+            # moved to a newer image and raised it to 2.43.
+            os: ubuntu-24.04
             bin: microclaw
             target_triple: x86_64-unknown-linux-gnu
             asset_triple: x86_64-linux-gnu
@@ -148,13 +156,16 @@ jobs:
             asset_triple: aarch64-linux-gnu
             archive_ext: tar.gz
           - label: macos-x86_64
-            os: macos-15-intel
+            # Cross-compiled on Apple Silicon: the Intel runners are the
+            # slowest and most queued, and doubled the release time.
+            os: macos-15
+            cross: true
             bin: microclaw
             target_triple: x86_64-apple-darwin
             asset_triple: x86_64-apple-darwin
             archive_ext: tar.gz
           - label: macos-arm64
-            os: macos-14
+            os: macos-15
             bin: microclaw
             target_triple: aarch64-apple-darwin
             asset_triple: aarch64-apple-darwin
@@ -187,6 +198,13 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Add cross-compilation target
+        if: matrix.target.cross
+        shell: bash
+        # Run inside the checkout so the target is added to the toolchain
+        # pinned by rust-toolchain.toml, which cargo uses.
+        run: rustup target add "${{ matrix.target.target_triple }}"
+
       - name: Restore Rust release cache
         uses: Swatinem/rust-cache@v2
         with:
@@ -195,11 +213,46 @@ jobs:
       - name: Build release binary
         shell: bash
         run: |
-          if [ "${{ matrix.flavor }}" = "full" ]; then
-            cargo build --release --features full
-          else
-            cargo build --release
+          TARGET_ARGS=()
+          if [ "${{ matrix.target.cross }}" = "true" ]; then
+            TARGET_ARGS=(--target "${{ matrix.target.target_triple }}")
           fi
+          if [ "${{ matrix.flavor }}" = "full" ]; then
+            cargo build --release --features full "${TARGET_ARGS[@]}"
+          else
+            cargo build --release "${TARGET_ARGS[@]}"
+            # MicroClaw Code ships as its own archive (mccode-<version>-<target>).
+            cargo build --release -p microclaw-code "${TARGET_ARGS[@]}"
+          fi
+          if [ "${{ matrix.target.cross }}" = "true" ]; then
+            # Packaging reads target/release.
+            mkdir -p target/release
+            for bin in microclaw mccode; do
+              if [ -f "target/${{ matrix.target.target_triple }}/release/$bin" ]; then
+                cp "target/${{ matrix.target.target_triple }}/release/$bin" target/release/
+              fi
+            done
+          fi
+
+      - name: Check cross-compiled architecture (macOS)
+        if: matrix.target.cross
+        shell: bash
+        run: |
+          for bin in target/release/microclaw target/release/mccode; do
+            [ -f "$bin" ] || continue
+            archs="$(lipo -archs "$bin")"
+            echo "$bin: $archs"
+            if [ "$archs" != "x86_64" ]; then
+              echo "::error::$bin is $archs, expected x86_64" >&2
+              exit 1
+            fi
+            # Smoke-run under Rosetta when it is installed.
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              arch -x86_64 "$bin" --version
+            else
+              echo "Rosetta unavailable; skipped running $bin"
+            fi
+          done
 
       - name: Prepare packaged binary name (Unix)
         if: matrix.target.archive_ext == 'tar.gz'
@@ -208,6 +261,22 @@ jobs:
           if [ "${{ matrix.flavor }}" = "full" ]; then
             cp "target/release/${{ matrix.target.bin }}" "target/release/microclaw-full"
           fi
+
+      - name: Check glibc floor (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Release binaries must run on glibc 2.39 (Ubuntu 24.04, Debian 13).
+          floor="2.39"
+          for bin in target/release/microclaw target/release/microclaw-full target/release/mccode; do
+            [ -f "$bin" ] || continue
+            needed="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)"
+            echo "$bin needs glibc ${needed}"
+            if [ "$(printf '%s\n%s\n' "$floor" "$needed" | sort -V | tail -n1)" != "$floor" ]; then
+              echo "::error::$bin needs glibc ${needed}, above the supported floor ${floor}" >&2
+              exit 1
+            fi
+          done
 
       - name: Package archive (Unix)
         if: matrix.target.archive_ext == 'tar.gz'
@@ -224,6 +293,11 @@ jobs:
           ASSET_NAME="${ASSET_PREFIX}-${RELEASE_VERSION}-${{ matrix.target.asset_triple }}.tar.gz"
           tar -czf "$ASSET_NAME" -C target/release "${PACKAGED_BIN}"
           echo "ASSET_NAME=$ASSET_NAME" >> "$GITHUB_ENV"
+          if [ "${{ matrix.flavor }}" = "default" ]; then
+            MCCODE_ASSET="mccode-${RELEASE_VERSION}-${{ matrix.target.asset_triple }}.tar.gz"
+            tar -czf "$MCCODE_ASSET" -C target/release mccode
+            echo "MCCODE_ASSET=$MCCODE_ASSET" >> "$GITHUB_ENV"
+          fi
 
       - name: Prepare packaged binary name (Windows)
         if: matrix.target.archive_ext == 'zip'
@@ -248,6 +322,11 @@ jobs:
           $assetName = "${assetPrefix}-${releaseVersion}-${{ matrix.target.asset_triple }}.zip"
           Compress-Archive -Path "target/release/${packagedBin}" -DestinationPath $assetName -Force
           "ASSET_NAME=$assetName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ("${{ matrix.flavor }}" -eq "default") {
+            $mccodeAsset = "mccode-${releaseVersion}-${{ matrix.target.asset_triple }}.zip"
+            Compress-Archive -Path "target/release/mccode.exe" -DestinationPath $mccodeAsset -Force
+            "MCCODE_ASSET=$mccodeAsset" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -256,115 +335,17 @@ jobs:
           path: ${{ env.ASSET_NAME }}
           if-no-files-found: error
 
-  build-work-portable-assets:
-    name: Build MicroClaw Work portable (${{ matrix.label }})
-    runs-on: ${{ matrix.runner }}
-    needs: verify-ci
-    env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: linux-x86_64
-            runner: ubuntu-latest
-            asset_triple: x86_64-linux-gnu
-            archive_ext: tar.gz
-          - label: linux-arm64
-            runner: ubuntu-24.04-arm
-            asset_triple: aarch64-linux-gnu
-            archive_ext: tar.gz
-          - label: windows-x86_64
-            runner: windows-latest
-            asset_triple: x86_64-windows-msvc
-            archive_ext: zip
-
-    steps:
-      - name: Checkout tag
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Install Linux desktop build and smoke dependencies
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libasound2-dev \
-            libfontconfig-dev \
-            libssl-dev \
-            libvulkan1 \
-            libwayland-dev \
-            libx11-xcb-dev \
-            libxkbcommon-x11-dev \
-            mesa-vulkan-drivers \
-            xvfb
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.96.1
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: microclaw-work-portable-${{ matrix.label }}
-
-      - name: Build portable Work binary
-        shell: bash
-        run: cargo build -p microclaw-work --profile work-release --locked
-
-      - name: Launch-smoke Linux portable binary
-        if: runner.os == 'Linux'
-        shell: bash
-        run: xvfb-run -a scripts/smoke_work_linux_app.sh work-release
-
-      - name: Launch-smoke Windows portable binary
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $binary = Resolve-Path 'target/work-release/microclaw-work.exe'
-          $process = Start-Process -FilePath $binary -PassThru
-          Start-Sleep -Seconds 3
-          if ($process.HasExited) {
-            throw "MicroClaw Work portable exited during launch smoke with $($process.ExitCode)"
-          }
-          Stop-Process -Id $process.Id
-          $process.WaitForExit()
-
-      - name: Package Linux portable archive
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          RELEASE_VERSION="${RELEASE_TAG#v}"
-          ASSET_NAME="microclaw-work-${RELEASE_VERSION}-${{ matrix.asset_triple }}.tar.gz"
-          mkdir -p work-portable/microclaw-work work-release-assets
-          cp target/work-release/microclaw-work work-portable/microclaw-work/
-          cp LICENSE work-portable/microclaw-work/LICENSE.txt
-          cp apps/microclaw-work/README.md work-portable/microclaw-work/README.md
-          tar -czf "work-release-assets/${ASSET_NAME}" -C work-portable microclaw-work
-
-      - name: Package Windows portable archive
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $releaseVersion = $env:RELEASE_TAG -replace '^v', ''
-          $assetName = "microclaw-work-${releaseVersion}-${{ matrix.asset_triple }}.zip"
-          New-Item -ItemType Directory -Force -Path 'work-portable/microclaw-work', 'work-release-assets' | Out-Null
-          Copy-Item 'target/work-release/microclaw-work.exe' 'work-portable/microclaw-work/'
-          Copy-Item 'LICENSE' 'work-portable/microclaw-work/LICENSE.txt'
-          Copy-Item 'apps/microclaw-work/README.md' 'work-portable/microclaw-work/README.md'
-          Compress-Archive -Path 'work-portable/microclaw-work' -DestinationPath "work-release-assets/$assetName" -Force
-
-      - name: Upload Work portable artifact
+      - name: Upload MicroClaw Code artifact
+        if: matrix.flavor == 'default'
         uses: actions/upload-artifact@v7
         with:
-          name: microclaw-work-portable-${{ matrix.label }}
-          path: work-release-assets/*
+          name: ${{ matrix.target.label }}-mccode
+          path: ${{ env.MCCODE_ASSET }}
           if-no-files-found: error
 
   build-container:
     name: Build Container (${{ matrix.arch }})
+    if: ${{ !inputs.dry_run }}
     runs-on: ${{ matrix.runner }}
     needs: verify-ci
     timeout-minutes: 60
@@ -531,6 +512,7 @@ jobs:
 
   reliability-scorecard:
     name: Reliability Scorecard
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     needs: verify-ci
     env:
@@ -573,9 +555,10 @@ jobs:
 
   publish-assets:
     name: Upload to GitHub Release
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     needs:
-      [build-assets, build-work-portable-assets, publish-container, reliability-scorecard]
+      [build-assets, publish-container, reliability-scorecard]
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
 
@@ -611,37 +594,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Download Work artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: microclaw-work-portable-*
-          path: dist
-          merge-multiple: true
-
       - name: Download reliability scorecard
         uses: actions/download-artifact@v8
         with:
           name: reliability-scorecard
           path: dist
           merge-multiple: true
-
-      - name: Include locally notarized Work DMG when present
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          WORK_DMG="microclaw-work-${RELEASE_TAG#v}-arm64-macos.dmg"
-          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 \
-            && gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-              --json assets --jq '.assets[].name' | grep -Fxq "${WORK_DMG}"; then
-            gh release download "${RELEASE_TAG}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --pattern "${WORK_DMG}" \
-              --dir dist \
-              --clobber
-          else
-            echo "No locally notarized Work DMG is present for ${RELEASE_TAG}."
-          fi
 
       - name: Verify release artifact set
         shell: bash

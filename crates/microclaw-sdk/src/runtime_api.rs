@@ -14,6 +14,120 @@ pub use microclaw_engine::{
 #[cfg(feature = "remote-worker")]
 pub use microclaw_engine::{WebSocketWorkerTransport, WorkerHost};
 
+/// Embedder tool gate (permission rules, hooks); see [`MicroClawBuilder::tool_gate`].
+pub use microclaw_engine::tool_gate::{
+    ToolGate, ToolGateCall, ToolGateDecision, ToolGateOutcome, ToolGateResult,
+};
+
+/// `RunRequest::metadata` key. Set it to `true` and a tool call that needs a
+/// human pauses the run: the Agent Engine emits `ApprovalRequired` and waits
+/// for `RunController::resolve_approval_confirmed(approval_id, "1" | "2" | "3")`
+/// (approve once, always allow the tool in this session, deny) instead of
+/// ending the run with a text prompt that the next message answers.
+pub const INTERACTIVE_APPROVALS: &str = microclaw_engine::headless::INTERACTIVE_APPROVALS_KEY;
+
+/// `RunRequest::metadata` key for an image attached to the prompt:
+/// `{"media_type": "image/png", "data": "<base64>"}`.
+#[cfg(feature = "full")]
+pub const IMAGE_METADATA: &str = microclaw_engine::headless::IMAGE_KEY;
+
+/// A workspace checkpoint (see `MicroClaw::checkpoint`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Abbreviated commit id; pass it to `restore_checkpoint`.
+    pub commit: String,
+    pub label: String,
+    /// RFC 3339.
+    pub timestamp: String,
+}
+
+#[cfg(feature = "full")]
+impl From<microclaw_engine::headless::HeadlessCheckpoint> for Checkpoint {
+    fn from(c: microclaw_engine::headless::HeadlessCheckpoint) -> Self {
+        Self {
+            commit: c.commit,
+            label: c.label,
+            timestamp: c.timestamp,
+        }
+    }
+}
+
+/// Token usage of one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionUsage {
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub by_model: Vec<ModelUsage>,
+}
+
+/// Result of compacting a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCompaction {
+    pub messages_before: usize,
+    pub messages_after: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    /// `none`, `pruned`, `summarized` or `fallback`.
+    pub method: String,
+}
+
+/// How full a session's context is (estimates; see `MicroClaw::context_usage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub model: String,
+    /// The model's context window (tokens).
+    pub window: usize,
+    /// Tokens kept free for the reply.
+    pub reserved_output: usize,
+    /// Tokens at which automatic compaction starts (0: disabled).
+    pub auto_compact_threshold: usize,
+    /// Tokens the next request carries (measured when available).
+    pub used_tokens: usize,
+    /// Input tokens of the last request, as reported by the provider.
+    pub last_request_tokens: Option<usize>,
+    pub summary_tokens: usize,
+    pub user_tokens: usize,
+    pub assistant_tokens: usize,
+    pub tool_call_tokens: usize,
+    pub tool_result_tokens: usize,
+    pub image_tokens: usize,
+    pub messages: usize,
+}
+
+impl ContextUsage {
+    /// Share of the usable window (window minus the output reserve) in use.
+    pub fn percent_used(&self) -> u8 {
+        let usable = self.window.saturating_sub(self.reserved_output).max(1);
+        ((self.used_tokens * 100) / usable).min(100) as u8
+    }
+}
+
+/// Token usage of one model within a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelUsage {
+    pub model: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+/// Who wrote a [`SessionMessage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMessageRole {
+    User,
+    Agent,
+}
+
+/// One stored message of a named session (see `MicroClaw::session_messages`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMessage {
+    pub role: SessionMessageRole,
+    pub content: String,
+    /// RFC 3339.
+    pub timestamp: String,
+}
+
 /// An SDK-level error that does not expose Server or Agent Engine implementation types.
 #[derive(Debug, thiserror::Error)]
 pub enum SdkError {
@@ -213,6 +327,9 @@ pub struct MicroClaw {
     skills: Arc<RwLock<SkillCatalog>>,
     #[cfg(feature = "full")]
     engine: Option<microclaw_engine::headless::HeadlessRuntime>,
+    /// Caller channel of the engine runtime (policy and override scope).
+    #[cfg(feature = "full")]
+    caller_channel: String,
 }
 
 impl MicroClaw {
@@ -224,6 +341,8 @@ impl MicroClaw {
             skills: Arc::new(RwLock::new(SkillCatalog::default())),
             #[cfg(feature = "full")]
             engine: None,
+            #[cfg(feature = "full")]
+            caller_channel: String::new(),
         }
     }
 
@@ -371,6 +490,226 @@ impl MicroClaw {
             .map_err(|error| SdkError::Runtime(error.to_string()))
     }
 
+    /// The most recent `limit` messages of a named session, oldest first:
+    /// user prompts (including steering) and the agent's final replies. Use
+    /// it to show history when resuming a session. Empty when the session
+    /// never ran.
+    #[cfg(feature = "full")]
+    pub fn session_messages(
+        &self,
+        session: impl AsRef<str>,
+        limit: usize,
+    ) -> Result<Vec<SessionMessage>, SdkError> {
+        let engine = self.engine.as_ref().ok_or_else(|| {
+            SdkError::Runtime("this Runtime has no configured Agent Engine".into())
+        })?;
+        engine
+            .session_messages(session.as_ref(), limit)
+            .map(|messages| {
+                messages
+                    .into_iter()
+                    .map(|message| SessionMessage {
+                        role: if message.from_agent {
+                            SessionMessageRole::Agent
+                        } else {
+                            SessionMessageRole::User
+                        },
+                        content: message.content,
+                        timestamp: message.timestamp,
+                    })
+                    .collect()
+            })
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    #[cfg(feature = "full")]
+    fn engine(&self) -> Result<&microclaw_engine::headless::HeadlessRuntime, SdkError> {
+        self.engine
+            .as_ref()
+            .ok_or_else(|| SdkError::Runtime("this Runtime has no configured Agent Engine".into()))
+    }
+
+    /// Snapshot the session's workspace now (requires a `workspace`) and
+    /// return the checkpoint holding its current state.
+    #[cfg(feature = "full")]
+    pub async fn checkpoint(
+        &self,
+        session: impl AsRef<str>,
+        label: impl AsRef<str>,
+    ) -> Result<Option<Checkpoint>, SdkError> {
+        self.engine()?
+            .checkpoint_session(&self.caller_channel, session.as_ref(), label.as_ref())
+            .await
+            .map(|c| c.map(Checkpoint::from))
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// Recent workspace checkpoints of a session, newest first.
+    #[cfg(feature = "full")]
+    pub async fn checkpoints(
+        &self,
+        session: impl AsRef<str>,
+        limit: usize,
+    ) -> Result<Vec<Checkpoint>, SdkError> {
+        self.engine()?
+            .session_checkpoints(&self.caller_channel, session.as_ref(), limit)
+            .await
+            .map(|list| list.into_iter().map(Checkpoint::from).collect())
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// Restore the workspace to a checkpoint. The current state is
+    /// checkpointed first and returned, so the restore can be undone.
+    #[cfg(feature = "full")]
+    pub async fn restore_checkpoint(
+        &self,
+        session: impl AsRef<str>,
+        commit: impl AsRef<str>,
+    ) -> Result<Option<Checkpoint>, SdkError> {
+        self.engine()?
+            .restore_session_checkpoint(&self.caller_channel, session.as_ref(), commit.as_ref())
+            .await
+            .map(|c| c.map(Checkpoint::from))
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// Token usage recorded for a session.
+    #[cfg(feature = "full")]
+    pub async fn session_usage(&self, session: impl AsRef<str>) -> Result<SessionUsage, SdkError> {
+        self.engine()?
+            .session_usage(session.as_ref())
+            .await
+            .map(|usage| SessionUsage {
+                requests: usage.requests,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                by_model: usage
+                    .by_model
+                    .into_iter()
+                    .map(
+                        |(model, requests, input_tokens, output_tokens)| ModelUsage {
+                            model,
+                            requests,
+                            input_tokens,
+                            output_tokens,
+                        },
+                    )
+                    .collect(),
+            })
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// The model the next run of a session uses.
+    #[cfg(feature = "full")]
+    pub async fn session_model(&self, session: impl AsRef<str>) -> Result<String, SdkError> {
+        self.engine()?
+            .session_model(&self.caller_channel, session.as_ref())
+            .await
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// Use another model for one session (`None` returns to the configured
+    /// one). Lives as long as this runtime. Returns the effective model.
+    #[cfg(feature = "full")]
+    pub async fn set_session_model(
+        &self,
+        session: impl AsRef<str>,
+        model: Option<&str>,
+    ) -> Result<String, SdkError> {
+        self.engine()?
+            .set_session_model(&self.caller_channel, session.as_ref(), model)
+            .await
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// Summarize a session's older messages now, keeping the last
+    /// `keep_recent` verbatim. Returns `(messages_before, messages_after)`.
+    #[cfg(feature = "full")]
+    pub async fn compact_session(
+        &self,
+        session: impl AsRef<str>,
+        keep_recent: usize,
+    ) -> Result<(usize, usize), SdkError> {
+        self.compact_session_with(session, keep_recent, None)
+            .await
+            .map(|c| (c.messages_before, c.messages_after))
+    }
+
+    /// Summarize a session's older messages now; `focus` tells the
+    /// summarizer what to keep (for example "the parser refactor").
+    #[cfg(feature = "full")]
+    pub async fn compact_session_with(
+        &self,
+        session: impl AsRef<str>,
+        keep_recent: usize,
+        focus: Option<&str>,
+    ) -> Result<SessionCompaction, SdkError> {
+        self.engine()?
+            .compact_session(&self.caller_channel, session.as_ref(), keep_recent, focus)
+            .await
+            .map(|c| SessionCompaction {
+                messages_before: c.messages_before,
+                messages_after: c.messages_after,
+                tokens_before: c.tokens_before,
+                tokens_after: c.tokens_after,
+                method: c.method,
+            })
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// Start session `to` from a summary of session `from` focused on the
+    /// next `goal`; `from` is unchanged. Returns the seeded context's
+    /// estimated tokens.
+    #[cfg(feature = "full")]
+    pub async fn handoff_session(
+        &self,
+        from: impl AsRef<str>,
+        to: impl AsRef<str>,
+        goal: &str,
+    ) -> Result<usize, SdkError> {
+        self.engine()?
+            .handoff_session(&self.caller_channel, from.as_ref(), to.as_ref(), goal)
+            .await
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// How full a session's context is.
+    #[cfg(feature = "full")]
+    pub async fn context_usage(&self, session: impl AsRef<str>) -> Result<ContextUsage, SdkError> {
+        self.engine()?
+            .context_usage(&self.caller_channel, session.as_ref())
+            .await
+            .map(|u| ContextUsage {
+                used_tokens: u.used(),
+                model: u.model,
+                window: u.window,
+                reserved_output: u.reserved_output,
+                auto_compact_threshold: u.auto_compact_threshold,
+                last_request_tokens: u.last_request_tokens,
+                summary_tokens: u.conversation.summary,
+                user_tokens: u.conversation.user_text,
+                assistant_tokens: u.conversation.assistant_text,
+                tool_call_tokens: u.conversation.tool_calls,
+                tool_result_tokens: u.conversation.tool_results,
+                image_tokens: u.conversation.images,
+                messages: u.conversation.messages,
+            })
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
+    /// Copy a session's conversation into a new session `to`.
+    #[cfg(feature = "full")]
+    pub async fn fork_session(
+        &self,
+        from: impl AsRef<str>,
+        to: impl AsRef<str>,
+    ) -> Result<(), SdkError> {
+        self.engine()?
+            .fork_session(from.as_ref(), to.as_ref())
+            .await
+            .map_err(|error| SdkError::Runtime(error.to_string()))
+    }
+
     /// Cancel one active Subagent task owned by the named session.
     #[cfg(feature = "full")]
     pub fn cancel_delegated_task(
@@ -394,6 +733,82 @@ impl MicroClaw {
                 ..AgentProfile::default()
             },
         }
+    }
+}
+
+/// A model provider the Agent Engine can be configured for, with its default
+/// endpoint and suggested models (used by setup flows).
+#[cfg(feature = "full")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProvider {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub default_base_url: &'static str,
+    pub models: &'static [&'static str],
+}
+
+/// The model providers known to this Agent Engine.
+#[cfg(feature = "full")]
+pub fn model_providers() -> Vec<ModelProvider> {
+    microclaw_engine::setup::provider_catalog()
+        .map(|entry| ModelProvider {
+            id: entry.id,
+            label: entry.label,
+            default_base_url: entry.default_base_url,
+            models: entry.models,
+        })
+        .collect()
+}
+
+/// Validate a MicroClaw configuration file for a channel-free embedded
+/// runtime without starting the Agent Engine.
+#[cfg(feature = "full")]
+pub fn validate_config_file(path: impl AsRef<Path>) -> Result<(), SdkError> {
+    microclaw_engine::config::Config::load_from_path_for_headless(path.as_ref())
+        .map(|_| ())
+        .map_err(|error| SdkError::Configuration(error.to_string()))
+}
+
+/// How shell commands are confined (see `MicroClawBuilder::shell_sandbox`).
+#[cfg(feature = "full")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellSandbox {
+    /// Run commands directly on the host.
+    Off,
+    /// Commands may read the machine (except credential directories such as
+    /// `~/.ssh`, `~/.aws`, `~/.microclaw`) but write only the workspace, the
+    /// temp directory, common tool caches and `writable_roots`.
+    WorkspaceWrite {
+        network: bool,
+        writable_roots: Vec<PathBuf>,
+    },
+}
+
+/// The OS sandbox available on this machine: `"bubblewrap"` (Linux) or
+/// `"seatbelt"` (macOS), or `None`.
+#[cfg(feature = "full")]
+pub fn local_sandbox() -> Option<&'static str> {
+    microclaw_engine::tool_runtime::local_sandbox::detect().map(|kind| kind.name())
+}
+
+/// Context settings for a coding workspace, applied where the configuration
+/// still has the chat-oriented defaults: compaction by tokens instead of
+/// message count, a larger verbatim tail, and whole source files in tool
+/// results (old outputs are pruned instead of truncated up front).
+#[cfg(feature = "full")]
+fn apply_workspace_context_defaults(config: &mut microclaw_engine::config::Config) {
+    if config.max_session_messages == 40 {
+        config.max_session_messages = 0;
+    }
+    if config.compact_keep_recent_tokens == 0 {
+        config.compact_keep_recent_tokens = 24_000;
+    }
+    config.explore_tool = true;
+    config.context_budget_hint = true;
+    if config.tool_result_truncation_threshold_chars == 4_000 {
+        config.tool_result_truncation_threshold_chars = 60_000;
+        config.tool_result_truncation_head_chars = 40_000;
+        config.tool_result_truncation_tail_chars = 10_000;
     }
 }
 
@@ -438,6 +853,14 @@ pub struct MicroClawBuilder {
     workspace: Option<PathBuf>,
     caller_channel: String,
     max_concurrent_runs: usize,
+    shell_sandbox: Option<ShellSandbox>,
+    command_reviewer: Option<Option<String>>,
+    compact_instructions: Option<String>,
+    context_window: Option<usize>,
+    context_tools: bool,
+    project_agents_dir: Option<PathBuf>,
+    tool_gate: Option<Arc<dyn ToolGate>>,
+    summary_model: Option<String>,
 }
 
 #[cfg(feature = "full")]
@@ -451,6 +874,14 @@ impl MicroClawBuilder {
             workspace: None,
             caller_channel: "embedded-app".into(),
             max_concurrent_runs: 4,
+            shell_sandbox: None,
+            command_reviewer: None,
+            compact_instructions: None,
+            context_window: None,
+            context_tools: false,
+            project_agents_dir: None,
+            tool_gate: None,
+            summary_model: None,
         }
     }
 
@@ -463,6 +894,14 @@ impl MicroClawBuilder {
             workspace: None,
             caller_channel: "embedded-app".into(),
             max_concurrent_runs: 4,
+            shell_sandbox: None,
+            command_reviewer: None,
+            compact_instructions: None,
+            context_window: None,
+            context_tools: false,
+            project_agents_dir: None,
+            tool_gate: None,
+            summary_model: None,
         }
     }
 
@@ -475,6 +914,14 @@ impl MicroClawBuilder {
             workspace: None,
             caller_channel: "embedded-app".into(),
             max_concurrent_runs: 4,
+            shell_sandbox: None,
+            command_reviewer: None,
+            compact_instructions: None,
+            context_window: None,
+            context_tools: false,
+            project_agents_dir: None,
+            tool_gate: None,
+            summary_model: None,
         }
     }
 
@@ -506,6 +953,63 @@ impl MicroClawBuilder {
         self
     }
 
+    /// Run shell commands under the operating system's sandbox (overrides
+    /// the configuration's `sandbox` section). When this machine has no
+    /// working OS sandbox (see [`local_sandbox`]) commands run unsandboxed.
+    pub fn shell_sandbox(mut self, sandbox: ShellSandbox) -> Self {
+        self.shell_sandbox = Some(sandbox);
+        self
+    }
+
+    /// Have a model annotate every approval request with a one-line verdict
+    /// (`SAFE` / `CAUTION` / `DANGEROUS …`, the `advisory` of
+    /// `ApprovalRequired`). `None` uses the configured main model.
+    pub fn command_reviewer(mut self, model: Option<String>) -> Self {
+        self.command_reviewer = Some(model);
+        self
+    }
+
+    /// Extra instructions for compaction summaries: what a summary of this
+    /// workspace's sessions must keep.
+    pub fn compact_instructions(mut self, instructions: Option<String>) -> Self {
+        self.compact_instructions = instructions.filter(|i| !i.trim().is_empty());
+        self
+    }
+
+    /// Treat the model's context window as this many tokens (overrides the
+    /// configured and built-in sizes; `None` keeps them).
+    pub fn context_window(mut self, tokens: Option<usize>) -> Self {
+        self.context_window = tokens.filter(|t| *t > 0);
+        self
+    }
+
+    /// Offer the model `context_note` / `rewind_context` (experimental).
+    pub fn context_tools(mut self, enabled: bool) -> Self {
+        self.context_tools = enabled;
+        self
+    }
+
+    /// Directory of project agent definitions (`<name>.md`) for the
+    /// `explore` tool. Only pass directories you trust.
+    pub fn project_agents_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.project_agents_dir = dir;
+        self
+    }
+
+    /// Consult `gate` before and after every tool call (main agent and
+    /// sub-agents): permission rules, user hooks. See [`ToolGate`].
+    pub fn tool_gate(mut self, gate: Arc<dyn ToolGate>) -> Self {
+        self.tool_gate = Some(gate);
+        self
+    }
+
+    /// Model for compaction summaries and handoffs (`None` keeps the
+    /// configured one, which defaults to the main model).
+    pub fn summary_model(mut self, model: Option<String>) -> Self {
+        self.summary_model = model.filter(|m| !m.trim().is_empty());
+        self
+    }
+
     pub async fn build(self) -> Result<MicroClaw, SdkError> {
         use microclaw_engine::config::Config;
         use microclaw_engine::headless::HeadlessRuntime;
@@ -531,6 +1035,56 @@ impl MicroClawBuilder {
             config.working_dir = path.to_string_lossy().into_owned();
             config.working_dir_isolation = microclaw_engine::config::WorkingDirIsolation::Direct;
             config.checkpoints_enabled = true;
+            apply_workspace_context_defaults(&mut config);
+        }
+        if self.compact_instructions.is_some() {
+            config.compact_instructions = self.compact_instructions;
+        }
+        if self.context_tools {
+            config.context_tools = true;
+        }
+        if let Some(dir) = self.project_agents_dir {
+            config.project_agents_dir = Some(dir.to_string_lossy().into_owned());
+        }
+        if let Some(model) = self.summary_model {
+            config.aux_models.compaction = Some(model);
+        }
+        if let Some(gate) = self.tool_gate {
+            config.tool_gate = microclaw_engine::tool_gate::ToolGateHandle::new(gate);
+        }
+        if let Some(window) = self.context_window {
+            config.model_context_window = window;
+            let model = config.model.clone();
+            config.model_context_windows.insert(model, window);
+        }
+        if let Some(model) = self.command_reviewer {
+            config.aux_models.approval_reviewer = Some(
+                model
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| config.model.clone()),
+            );
+        }
+        match self.shell_sandbox {
+            Some(ShellSandbox::Off) => {
+                config.sandbox.mode = microclaw_engine::config::SandboxMode::Off;
+            }
+            Some(ShellSandbox::WorkspaceWrite {
+                network,
+                writable_roots,
+            }) if local_sandbox().is_some() => {
+                config.sandbox.mode = microclaw_engine::config::SandboxMode::All;
+                config.sandbox.backend = microclaw_engine::config::SandboxBackend::Local;
+                config.sandbox.no_network = !network;
+                config.sandbox.require_runtime = false;
+                config.sandbox.writable_roots = writable_roots
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+            }
+            Some(ShellSandbox::WorkspaceWrite { .. }) => {
+                config.sandbox.mode = microclaw_engine::config::SandboxMode::Off;
+            }
+            None => {}
         }
         let engine = HeadlessRuntime::load(config)
             .await
@@ -538,11 +1092,12 @@ impl MicroClawBuilder {
         let skills = skill_catalog(engine.skill_catalog(true));
         let runtime = engine
             .clone()
-            .into_embedded_runtime(self.caller_channel, self.max_concurrent_runs)?;
+            .into_embedded_runtime(self.caller_channel.clone(), self.max_concurrent_runs)?;
         Ok(MicroClaw {
             runtime,
             skills: Arc::new(RwLock::new(skills)),
             engine: Some(engine),
+            caller_channel: self.caller_channel,
         })
     }
 }
@@ -752,5 +1307,23 @@ mod tests {
         let removed = sdk.remove_skill("sdk-second").unwrap();
         assert!(removed.archived_at.join("SKILL.md").is_file());
         assert!(removed.skills.find("sdk-second").is_none());
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn exposes_provider_catalog_and_config_validation() {
+        let providers = model_providers();
+        assert!(providers.iter().any(|p| p.id == "anthropic"));
+        assert!(providers.iter().any(|p| p.id == "openai"));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        std::fs::write(&path, "llm_provider: ollama\nmodel: local\napi_key: \"\"\n").unwrap();
+        validate_config_file(&path).unwrap();
+        std::fs::write(&path, "llm_provider: [not, a, string]\n").unwrap();
+        assert_eq!(
+            validate_config_file(&path).unwrap_err().code(),
+            SdkErrorCode::Configuration
+        );
     }
 }

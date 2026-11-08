@@ -7,8 +7,8 @@ import styles from './index.module.css';
 import {getHomeMessages} from '../home-i18n';
 
 const PATH_COMMANDS = {
-  sdk: 'microclaw-sdk = { version = "0.11.0", features = ["full"] }',
-  work: 'brew tap microclaw/tap && brew install --cask microclaw-work',
+  sdk: 'cargo add microclaw-sdk --features full',
+  code: 'curl -fsSL https://microclaw.org/install-mccode.sh | bash && mccode setup',
   server: {
     macos: 'curl -fsSL https://microclaw.org/install.sh | bash',
     linux: 'curl -fsSL https://microclaw.org/install.sh | bash',
@@ -83,11 +83,11 @@ function HomepageHeader() {
       ...messages.paths.sdk,
     },
     {
-      id: 'work',
+      id: 'code',
       className: styles.pathCardWork,
-      command: PATH_COMMANDS.work,
-      href: '/docs/work',
-      ...messages.paths.work,
+      command: PATH_COMMANDS.code,
+      href: '/docs/code',
+      ...messages.paths.code,
     },
     {
       id: 'server',
@@ -107,9 +107,6 @@ function HomepageHeader() {
         <div className={styles.heroContent}>
           <div className={styles.heroLead}>
             <div className={styles.eyebrow}>{messages.eyebrow}</div>
-            <Link className={styles.releasePill} href="https://github.com/microclaw/microclaw/releases/tag/v0.11.0">
-              {messages.release} <span aria-hidden="true">→</span>
-            </Link>
             <Heading as="h1" className={styles.heroTitle}>
               {messages.heroTitle}
             </Heading>
@@ -145,6 +142,11 @@ function HomepageHeader() {
                     {copiedPath === path.id ? messages.copied : messages.copy}
                   </button>
                 </div>
+                {path.extraHref && (
+                  <a className={styles.pathExtra} href={path.extraHref} target="_blank" rel="noopener noreferrer">
+                    {path.extraLabel} <span aria-hidden="true">↗</span>
+                  </a>
+                )}
                 <Link className={styles.pathAction} to={path.href}>
                   {path.action} <span aria-hidden="true">→</span>
                 </Link>
@@ -168,8 +170,8 @@ function ArchitectureMap({label}) {
           <strong>Rust SDK</strong>
         </div>
         <div className={`${styles.archEntry} ${styles.archEntryWork}`}>
-          <span>02 · Desktop</span>
-          <strong>MicroClaw Work</strong>
+          <span>02 · Code</span>
+          <strong>MicroClaw Code</strong>
         </div>
         <div className={`${styles.archEntry} ${styles.archEntryServer}`}>
           <span>03 · Service</span>

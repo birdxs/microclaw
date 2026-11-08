@@ -12,9 +12,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, RwLock};
 
-use crate::agent_engine::{
-    process_with_agent_profile_guarded_mode, AgentEvent, AgentRequestContext,
-};
+use crate::agent_engine::{run_agent_turn, AgentEvent, AgentRequestContext, AgentTurn};
 use crate::chat_turn_queue::PendingMessage;
 use crate::config::Config;
 use crate::hooks::HookManager;
@@ -35,7 +33,10 @@ use microclaw_core::run_protocol::{
 use microclaw_core::runtime_event::RuntimeEventEnvelope;
 
 pub const HEADLESS_CHANNEL: &str = "headless";
-pub const WORK_CHANNEL: &str = "work";
+pub const CODE_CHANNEL: &str = "code";
+/// `RunRequest::metadata` key: `true` makes gated tool calls wait in-run for
+/// `RuntimeControl::ResolveApproval` (see [`crate::approval_broker`]).
+pub const INTERACTIVE_APPROVALS_KEY: &str = "interactive_approvals";
 
 #[derive(Debug, Clone)]
 pub struct HeadlessRunRequest {
@@ -44,6 +45,8 @@ pub struct HeadlessRunRequest {
     pub sender_name: String,
     pub run_id: Option<String>,
     pub caller_channel: String,
+    /// `(base64, media type)` image attached to the prompt.
+    pub image: Option<(String, String)>,
 }
 
 impl HeadlessRunRequest {
@@ -54,18 +57,33 @@ impl HeadlessRunRequest {
             sender_name: "cli".into(),
             run_id: None,
             caller_channel: HEADLESS_CHANNEL.into(),
+            image: None,
         }
     }
 
-    pub fn work(prompt: String, session: Option<String>, run_id: String) -> Self {
+    pub fn code(prompt: String, session: Option<String>, run_id: String) -> Self {
         Self {
             prompt,
             session,
-            sender_name: "work".into(),
+            sender_name: "code".into(),
             run_id: Some(run_id),
-            caller_channel: WORK_CHANNEL.into(),
+            caller_channel: CODE_CHANNEL.into(),
+            image: None,
         }
     }
+}
+
+/// `RunRequest::metadata` key carrying an image for the prompt:
+/// `{"media_type": "image/png", "data": "<base64>"}`.
+pub const IMAGE_KEY: &str = "image";
+
+fn image_from_metadata(
+    metadata: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Option<(String, String)> {
+    let image = metadata.get(IMAGE_KEY)?;
+    let data = image.get("data")?.as_str()?.to_string();
+    let media_type = image.get("media_type")?.as_str()?.to_string();
+    (!data.is_empty() && media_type.starts_with("image/")).then_some((data, media_type))
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +91,69 @@ pub struct HeadlessRunResult {
     pub run_id: String,
     pub chat_id: i64,
     pub response: String,
+}
+
+/// One stored message of an embedded session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessSessionMessage {
+    /// `true` for the agent's replies, `false` for user prompts.
+    pub from_agent: bool,
+    pub content: String,
+    pub timestamp: String,
+}
+
+/// One filesystem checkpoint of a session's working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessCheckpoint {
+    pub commit: String,
+    pub label: String,
+    pub timestamp: String,
+}
+
+/// Token usage of one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeadlessUsage {
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    /// `(model, requests, input_tokens, output_tokens)`, largest first.
+    pub by_model: Vec<(String, i64, i64, i64)>,
+}
+
+/// Result of compacting a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessCompaction {
+    pub messages_before: usize,
+    pub messages_after: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    /// `none`, `pruned`, `summarized` or `fallback`.
+    pub method: String,
+}
+
+/// How full a session's context is (see [`HeadlessRuntime::context_usage`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessContextUsage {
+    pub model: String,
+    pub window: usize,
+    pub reserved_output: usize,
+    /// Tokens at which automatic compaction starts (0: disabled).
+    pub auto_compact_threshold: usize,
+    /// Input tokens of the session's last request, as reported by the
+    /// provider (system prompt, tools and messages).
+    pub last_request_tokens: Option<usize>,
+    /// Estimated tokens of the stored conversation, by kind.
+    pub conversation: crate::context_window::ContextBreakdown,
+}
+
+impl HeadlessContextUsage {
+    /// Tokens the next request will carry: the last measured request, or
+    /// the conversation estimate when there is none yet.
+    pub fn used(&self) -> usize {
+        self.last_request_tokens
+            .unwrap_or_else(|| self.conversation.total())
+            .max(self.conversation.total())
+    }
 }
 
 /// UI-neutral projection of one durable Subagent run.
@@ -96,7 +177,7 @@ pub struct HeadlessSubagentRun {
 /// Reusable application service for one-shot tasks.
 ///
 /// It owns the existing provider-neutral Agent Engine state but starts no
-/// channel, Web server, or scheduler. Both the CLI and Work adapters call this
+/// channel, Web server, or scheduler. Both `microclaw run` and MicroClaw Code call this
 /// service instead of assembling or copying an Agent Loop.
 #[derive(Clone)]
 pub struct HeadlessRuntime {
@@ -134,9 +215,30 @@ impl RunExecutor for HeadlessRunExecutor {
             .session_id
             .clone()
             .unwrap_or_else(|| SessionId::new("default"));
+        // Opt-in in-run approvals: while this guard lives, gated tool calls
+        // wait for `RuntimeControl::ResolveApproval` instead of ending the
+        // run with a text prompt.
+        let interactive_approvals = request
+            .metadata
+            .get(INTERACTIVE_APPROVALS_KEY)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let approval_chat_id = if interactive_approvals {
+            Some(
+                self.runtime
+                    .resolve_session_chat_id(session.as_str())
+                    .await
+                    .map_err(runtime_internal_error)?,
+            )
+        } else {
+            None
+        };
+        let _approval_broker = approval_chat_id
+            .map(|chat_id| crate::approval_broker::register(&self.caller_channel, chat_id));
         let (legacy_event_tx, mut legacy_event_rx) = mpsc::unbounded_channel();
         let run = self.runtime.run_with_profile(
             HeadlessRunRequest {
+                image: image_from_metadata(&request.metadata),
                 prompt: request.prompt,
                 session: Some(session.to_string()),
                 sender_name: self.caller_channel.clone(),
@@ -193,13 +295,41 @@ impl RunExecutor for HeadlessRunExecutor {
                                 });
                             }
                         }
-                        RuntimeControl::ResolveApproval { .. } => {
-                            control.reject(RuntimeError {
-                                code: RuntimeErrorCode::Unavailable,
-                                message: "the current Agent Engine approval bridge is unavailable"
-                                    .into(),
-                                retryable: false,
-                            });
+                        RuntimeControl::ResolveApproval { approval_id, decision, .. } => {
+                            let Some(chat_id) = approval_chat_id else {
+                                control.reject(RuntimeError {
+                                    code: RuntimeErrorCode::Unavailable,
+                                    message: format!(
+                                        "in-run approvals are off for this run; set request metadata `{INTERACTIVE_APPROVALS_KEY}: true`"
+                                    ),
+                                    retryable: false,
+                                });
+                                continue;
+                            };
+                            let Some(decision) = crate::approval_broker::ApprovalDecision::parse(&decision) else {
+                                control.reject(RuntimeError {
+                                    code: RuntimeErrorCode::InvalidRequest,
+                                    message: format!(
+                                        "unknown approval decision `{decision}` (use 1/approve, 2/always, 3/deny or defer)"
+                                    ),
+                                    retryable: false,
+                                });
+                                continue;
+                            };
+                            if crate::approval_broker::resolve(
+                                &self.caller_channel,
+                                chat_id,
+                                &approval_id,
+                                decision,
+                            ) {
+                                control.accept();
+                            } else {
+                                control.reject(RuntimeError {
+                                    code: RuntimeErrorCode::Unavailable,
+                                    message: format!("no pending approval `{approval_id}`"),
+                                    retryable: false,
+                                });
+                            }
                         }
                         }
                     }
@@ -225,7 +355,7 @@ impl RunExecutor for HeadlessRunExecutor {
             streaming: true,
             cancellation: true,
             steering: true,
-            approvals: false,
+            approvals: true,
             skills: true,
             subagents: true,
             remote_workers: false,
@@ -324,6 +454,399 @@ impl HeadlessRuntime {
             .collect())
     }
 
+    /// The most recent `limit` stored messages of a named embedded session,
+    /// oldest first: user prompts (including steering) and final replies.
+    /// Empty for a session that never ran.
+    pub fn session_messages(
+        &self,
+        session: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<HeadlessSessionMessage>> {
+        let external_chat_id = format!("headless:{}", session.trim());
+        let Some(chat_id) = self
+            .state
+            .db
+            .find_chat_id(HEADLESS_CHANNEL, &external_chat_id)?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .state
+            .db
+            .get_recent_messages(chat_id, limit.clamp(1, 10_000))?
+            .into_iter()
+            .map(|message| HeadlessSessionMessage {
+                from_agent: message.is_from_bot,
+                content: message.content,
+                timestamp: message.timestamp,
+            })
+            .collect())
+    }
+
+    async fn existing_session_chat_id(&self, session: &str) -> anyhow::Result<Option<i64>> {
+        let external_chat_id = format!("headless:{}", session.trim());
+        let db = self.state.db.clone();
+        Ok(call_blocking(db, move |db| {
+            db.find_chat_id(HEADLESS_CHANNEL, &external_chat_id)
+        })
+        .await?)
+    }
+
+    fn checkpoint_paths(
+        &self,
+        channel: &str,
+        chat_id: i64,
+    ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+        if !self.state.config.checkpoints_enabled {
+            anyhow::bail!("checkpoints are disabled for this runtime");
+        }
+        let working_dir = crate::internal::tool_runtime::runtime::working_dir_for_context(
+            Path::new(&self.state.config.working_dir),
+            self.state.config.working_dir_isolation,
+            channel,
+            chat_id,
+        );
+        let shadow_root = std::path::PathBuf::from(&self.state.config.data_dir).join("checkpoints");
+        let shadow_repo = crate::checkpoint::shadow_repo_path(&shadow_root, &working_dir);
+        Ok((shadow_repo, working_dir))
+    }
+
+    /// Snapshot the session's working directory now and return the checkpoint
+    /// that holds its current state (a new one, or the latest when nothing
+    /// changed since). Requires `checkpoints_enabled`.
+    pub async fn checkpoint_session(
+        &self,
+        channel: &str,
+        session: &str,
+        label: &str,
+    ) -> anyhow::Result<Option<HeadlessCheckpoint>> {
+        let chat_id = self.resolve_session_chat_id(session).await?;
+        let (shadow_repo, working_dir) = self.checkpoint_paths(channel, chat_id)?;
+        crate::checkpoint::snapshot(&shadow_repo, &working_dir, label)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(crate::checkpoint::list(&shadow_repo, &working_dir, 1)
+            .await
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .next()
+            .map(|c| HeadlessCheckpoint {
+                commit: c.commit,
+                label: c.label,
+                timestamp: c.timestamp,
+            }))
+    }
+
+    /// Recent checkpoints of the session's working directory, newest first.
+    pub async fn session_checkpoints(
+        &self,
+        channel: &str,
+        session: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<HeadlessCheckpoint>> {
+        let chat_id = self.resolve_session_chat_id(session).await?;
+        let (shadow_repo, working_dir) = self.checkpoint_paths(channel, chat_id)?;
+        Ok(
+            crate::checkpoint::list(&shadow_repo, &working_dir, limit.clamp(1, 500))
+                .await
+                .map_err(anyhow::Error::msg)?
+                .into_iter()
+                .map(|c| HeadlessCheckpoint {
+                    commit: c.commit,
+                    label: c.label,
+                    timestamp: c.timestamp,
+                })
+                .collect(),
+        )
+    }
+
+    /// Restore the session's working directory to `commit`. The current
+    /// state is checkpointed first, so a restore can itself be undone.
+    pub async fn restore_session_checkpoint(
+        &self,
+        channel: &str,
+        session: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<HeadlessCheckpoint>> {
+        let before = self
+            .checkpoint_session(channel, session, &format!("before restoring {commit}"))
+            .await?;
+        let chat_id = self.resolve_session_chat_id(session).await?;
+        let (shadow_repo, working_dir) = self.checkpoint_paths(channel, chat_id)?;
+        crate::checkpoint::restore(&shadow_repo, &working_dir, commit)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(before)
+    }
+
+    /// Token usage recorded for a session.
+    pub async fn session_usage(&self, session: &str) -> anyhow::Result<HeadlessUsage> {
+        let Some(chat_id) = self.existing_session_chat_id(session).await? else {
+            return Ok(HeadlessUsage::default());
+        };
+        let db = self.state.db.clone();
+        Ok(call_blocking(db, move |db| {
+            let summary = db.get_llm_usage_summary(Some(chat_id))?;
+            let by_model = db
+                .get_llm_usage_by_model(Some(chat_id), None, Some(20))?
+                .into_iter()
+                .map(|m| (m.model, m.requests, m.input_tokens, m.output_tokens))
+                .collect();
+            Ok::<_, microclaw_core::error::MicroClawError>(HeadlessUsage {
+                requests: summary.requests,
+                input_tokens: summary.input_tokens,
+                output_tokens: summary.output_tokens,
+                by_model,
+            })
+        })
+        .await?)
+    }
+
+    /// The model the next run of this session uses.
+    pub async fn session_model(&self, channel: &str, session: &str) -> anyhow::Result<String> {
+        let chat_id = self.resolve_session_chat_id(session).await?;
+        Ok(
+            crate::agent_engine::resolve_effective_provider_and_model(
+                &self.state,
+                channel,
+                chat_id,
+            )
+            .await
+            .1,
+        )
+    }
+
+    /// Override the model for one session (`None` clears the override).
+    /// Runtime-only, like `/model here`. Returns the effective model.
+    pub async fn set_session_model(
+        &self,
+        channel: &str,
+        session: &str,
+        model: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let chat_id = self.resolve_session_chat_id(session).await?;
+        let key = crate::chat_commands::chat_scoped_override_key(channel, chat_id);
+        {
+            let mut overrides = self.state.llm_model_overrides.write().await;
+            match model {
+                Some(model) => {
+                    let model = crate::config::normalize_model_name(model)
+                        .ok_or_else(|| anyhow::anyhow!("invalid model name `{model}`"))?;
+                    overrides.insert(key, model);
+                }
+                None => {
+                    overrides.remove(&key);
+                }
+            }
+        }
+        self.session_model(channel, session).await
+    }
+
+    /// Summarize older messages of a session now (the same compaction a long
+    /// session gets automatically, but always summarizing). `focus` steers
+    /// what the summary keeps.
+    pub async fn compact_session(
+        &self,
+        channel: &str,
+        session: &str,
+        keep_recent: usize,
+        focus: Option<&str>,
+    ) -> anyhow::Result<HeadlessCompaction> {
+        let Some(chat_id) = self.existing_session_chat_id(session).await? else {
+            anyhow::bail!("session `{session}` has no conversation yet");
+        };
+        let db = self.state.db.clone();
+        let Some((json, _)) = call_blocking(db, move |db| db.load_session(chat_id)).await? else {
+            anyhow::bail!("session `{session}` has no conversation yet");
+        };
+        let messages: Vec<microclaw_core::llm_types::Message> = serde_json::from_str(&json)?;
+        let before = messages.len();
+        crate::agent_engine::archive_conversation(
+            &self.state.config.data_dir,
+            channel,
+            chat_id,
+            &messages,
+        );
+        let outcome = crate::agent_engine::compact_conversation(
+            &self.state,
+            channel,
+            chat_id,
+            &messages,
+            crate::agent_engine::CompactOptions {
+                keep_recent: keep_recent.max(2),
+                focus: focus.map(str::to_string),
+                force_summary: true,
+                target_tokens: None,
+            },
+        )
+        .await;
+        if outcome.changed() {
+            let json = serde_json::to_string(&outcome.messages)?;
+            let db = self.state.db.clone();
+            call_blocking(db, move |db| db.save_session(chat_id, &json)).await?;
+        }
+        Ok(HeadlessCompaction {
+            messages_before: before,
+            messages_after: outcome.messages.len(),
+            tokens_before: outcome.tokens_before,
+            tokens_after: outcome.tokens_after,
+            method: outcome.method.to_string(),
+        })
+    }
+
+    /// How full a session's context is: the model's window and compaction
+    /// threshold, the last request's size and where the conversation's
+    /// tokens go.
+    pub async fn context_usage(
+        &self,
+        channel: &str,
+        session: &str,
+    ) -> anyhow::Result<HeadlessContextUsage> {
+        let model = self.session_model(channel, session).await?;
+        let budget = crate::context_window::ContextBudget::for_model(&self.state.config, &model);
+        let mut usage = HeadlessContextUsage {
+            model: model.clone(),
+            window: budget.window,
+            reserved_output: budget.reserved_output,
+            auto_compact_threshold: budget.threshold,
+            last_request_tokens: None,
+            conversation: Default::default(),
+        };
+        let Some(chat_id) = self.existing_session_chat_id(session).await? else {
+            return Ok(usage);
+        };
+        let db = self.state.db.clone();
+        let (stored, latest) = call_blocking(db, move |db| {
+            Ok::<_, microclaw_core::error::MicroClawError>((
+                db.load_session(chat_id)?,
+                db.latest_agent_request(chat_id)?,
+            ))
+        })
+        .await?;
+        if let Some((json, _)) = stored {
+            let messages: Vec<microclaw_core::llm_types::Message> =
+                serde_json::from_str(&json).unwrap_or_default();
+            usage.conversation = crate::context_window::breakdown(&messages);
+        }
+        usage.last_request_tokens = latest
+            .filter(|(_, last_model)| last_model == &model)
+            .map(|(tokens, _)| tokens.max(0) as usize);
+        Ok(usage)
+    }
+
+    /// Copy a session's conversation (agent context and stored messages)
+    /// into a new session. Fails when `to` already has a conversation.
+    pub async fn fork_session(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        let Some(from_id) = self.existing_session_chat_id(from).await? else {
+            anyhow::bail!("session `{from}` has no conversation to fork");
+        };
+        let to_id = self.resolve_session_chat_id(to).await?;
+        let parent_key = format!("headless:{}", from.trim());
+        let db = self.state.db.clone();
+        call_blocking(db, move |db| {
+            if db.load_session(to_id)?.is_some() {
+                return Err(microclaw_core::error::MicroClawError::Config(
+                    "the target session already has a conversation".into(),
+                ));
+            }
+            for message in db.get_all_messages(from_id)? {
+                db.store_message(&StoredMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    chat_id: to_id,
+                    ..message
+                })?;
+            }
+            if let Some((json, _)) = db.load_session(from_id)? {
+                let fork_point = serde_json::from_str::<Vec<serde_json::Value>>(&json)
+                    .map(|m| m.len() as i64)
+                    .ok();
+                db.save_session_with_meta(to_id, &json, Some(&parent_key), fork_point, None)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Start session `to` from a summary of session `from` focused on
+    /// `goal` (the original session is unchanged). Returns the estimated
+    /// tokens of the seeded context.
+    pub async fn handoff_session(
+        &self,
+        channel: &str,
+        from: &str,
+        to: &str,
+        goal: &str,
+    ) -> anyhow::Result<usize> {
+        let Some(from_id) = self.existing_session_chat_id(from).await? else {
+            anyhow::bail!("session `{from}` has no conversation to hand off");
+        };
+        let db = self.state.db.clone();
+        let Some((json, _)) = call_blocking(db, move |db| db.load_session(from_id)).await? else {
+            anyhow::bail!("session `{from}` has no conversation to hand off");
+        };
+        let messages: Vec<microclaw_core::llm_types::Message> = serde_json::from_str(&json)?;
+        let to_id = self.resolve_session_chat_id(to).await?;
+        let previous = crate::context_window::previous_summary(&messages);
+        let focus = format!(
+            "Only what matters for the next task: {}. Leave out finished work that does not affect it.",
+            goal.trim()
+        );
+        let mut summary = previous.clone();
+        for chunk in crate::context_window::chunk_text(
+            &crate::context_window::render_for_summary(&messages),
+            60_000,
+        ) {
+            let request = crate::context_window::summary_request(
+                summary.as_deref(),
+                &chunk,
+                Some(&focus),
+                self.state.config.compact_instructions.as_deref(),
+            );
+            match crate::agent_engine::summarize_once(&self.state, channel, from_id, request).await
+            {
+                Ok(text) if !text.trim().is_empty() => summary = Some(text),
+                _ => {
+                    summary = Some(crate::context_window::fallback_summary(&messages));
+                    break;
+                }
+            }
+        }
+        let summary = summary.unwrap_or_else(|| crate::context_window::fallback_summary(&messages));
+        let mut text = crate::context_window::summary_message_text(&summary, &messages);
+        text.push_str(&format!(
+            "\n## Next task\n{}\n(This session was started from a handoff of session `{}`.)\n",
+            goal.trim(),
+            from.trim()
+        ));
+        let seeded = vec![
+            microclaw_core::llm_types::Message {
+                role: "user".into(),
+                content: microclaw_core::llm_types::MessageContent::Text(text),
+            },
+            microclaw_core::llm_types::Message {
+                role: "assistant".into(),
+                content: microclaw_core::llm_types::MessageContent::Text(
+                    "Understood. I have the handoff summary and the next task.".into(),
+                ),
+            },
+        ];
+        let tokens = crate::context_window::estimate_messages_tokens(&seeded);
+        let json = serde_json::to_string(&seeded)?;
+        let parent_key = format!("headless:{}", from.trim());
+        let db = self.state.db.clone();
+        call_blocking(db, move |db| {
+            if db.load_session(to_id)?.is_some() {
+                return Err(microclaw_core::error::MicroClawError::Config(
+                    "the target session already has a conversation".into(),
+                ));
+            }
+            db.save_session_with_meta(to_id, &json, Some(&parent_key), None, None)
+        })
+        .await?;
+        Ok(tokens)
+    }
+
     /// Persist and promptly signal cancellation for one Subagent owned by the session.
     pub fn cancel_subagent(&self, session: &str, run_id: &str) -> anyhow::Result<bool> {
         let external_chat_id = format!("headless:{}", session.trim());
@@ -344,7 +867,7 @@ impl HeadlessRuntime {
 
     /// Build a standalone runtime from a loaded product config.
     ///
-    /// This is the Work/headless bootstrap path. It intentionally initializes
+    /// This is the Code/headless bootstrap path. It intentionally initializes
     /// no chat adapters, Web routes, scheduler, or gateway.
     pub async fn load(mut config: Config) -> anyhow::Result<Self> {
         let data_root = config.data_root_dir();
@@ -475,20 +998,16 @@ impl HeadlessRuntime {
             }
             None => (None, None),
         };
-        let response = process_with_agent_profile_guarded_mode(
+        let response = run_agent_turn(
             &self.state,
-            AgentRequestContext {
+            AgentTurn::new(AgentRequestContext {
                 caller_channel: &caller_channel,
                 chat_id,
                 chat_type: "private",
-            },
-            None,
-            None,
-            raw_event_tx.as_ref(),
-            None,
-            false,
-            None,
-            profile,
+            })
+            .events(raw_event_tx.as_ref())
+            .profile(profile)
+            .image(request.image.clone()),
         )
         .await;
         drop(raw_event_tx);
@@ -524,8 +1043,8 @@ impl HeadlessRuntime {
             .await
     }
 
-    pub async fn cancel_work_session(&self, session: &str) -> anyhow::Result<usize> {
-        self.cancel_session_for_channel(WORK_CHANNEL, session).await
+    pub async fn cancel_code_session(&self, session: &str) -> anyhow::Result<usize> {
+        self.cancel_session_for_channel(CODE_CHANNEL, session).await
     }
 
     async fn cancel_session_for_channel(
@@ -547,8 +1066,8 @@ impl HeadlessRuntime {
             .await
     }
 
-    pub async fn steer_work_session(&self, session: &str, content: &str) -> anyhow::Result<bool> {
-        self.steer_session_for_channel(WORK_CHANNEL, session, content)
+    pub async fn steer_code_session(&self, session: &str, content: &str) -> anyhow::Result<bool> {
+        self.steer_session_for_channel(CODE_CHANNEL, session, content)
             .await
     }
 
@@ -566,7 +1085,7 @@ impl HeadlessRuntime {
         let message_id = uuid::Uuid::new_v4().to_string();
         let timestamp = chrono::Utc::now().to_rfc3339();
         let pending = PendingMessage {
-            sender_name: "work".into(),
+            sender_name: "code".into(),
             content: content.to_string(),
             message_id: message_id.clone(),
             timestamp: timestamp.clone(),
@@ -583,7 +1102,7 @@ impl HeadlessRuntime {
         let stored = StoredMessage {
             id: message_id,
             chat_id,
-            sender_name: "work".into(),
+            sender_name: "code".into(),
             content: content.to_string(),
             is_from_bot: false,
             timestamp,
@@ -906,7 +1425,7 @@ mod tests {
 
         let result = runtime
             .run(
-                HeadlessRunRequest::work(
+                HeadlessRunRequest::code(
                     "answer through the shared loop".into(),
                     Some("work-test".into()),
                     "work-run-test".into(),
@@ -990,7 +1509,7 @@ mod tests {
             "---\nname: rust-review\ndescription: Review Rust\n---\nCHECK_AGENT_SKILL_BODY\n",
         )
         .unwrap();
-        let runtime = headless.into_embedded_runtime(WORK_CHANNEL, 1).unwrap();
+        let runtime = headless.into_embedded_runtime(CODE_CHANNEL, 1).unwrap();
         let profile = AgentProfile {
             name: "reviewer".into(),
             system_prompt: Some("CHECK_AGENT_PROFILE_PROMPT".into()),
@@ -1022,7 +1541,7 @@ mod tests {
                 tools: captured.clone(),
             }),
         )
-        .into_embedded_runtime(WORK_CHANNEL, 1)
+        .into_embedded_runtime(CODE_CHANNEL, 1)
         .unwrap();
         let profile = AgentProfile {
             name: "reviewer".into(),
@@ -1053,7 +1572,7 @@ mod tests {
         let run = tokio::spawn(async move {
             running_runtime
                 .run(
-                    HeadlessRunRequest::work(
+                    HeadlessRunRequest::code(
                         "wait for cancellation".into(),
                         Some("cancel-test".into()),
                         "cancel-run-test".into(),
@@ -1065,7 +1584,7 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if runtime.cancel_work_session("cancel-test").await.unwrap() > 0 {
+                if runtime.cancel_code_session("cancel-test").await.unwrap() > 0 {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1111,7 +1630,7 @@ mod tests {
             .drain_pending(HEADLESS_CHANNEL, chat_id)
             .await;
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].sender_name, "work");
+        assert_eq!(pending[0].sender_name, "code");
         assert_eq!(pending[0].content, "Focus on the parser first");
         drop(turn);
 
@@ -1140,7 +1659,7 @@ mod tests {
         let run = tokio::spawn(async move {
             running_runtime
                 .run(
-                    HeadlessRunRequest::work(
+                    HeadlessRunRequest::code(
                         "Start with the whole task".into(),
                         Some("live-steer".into()),
                         "live-steer-run".into(),
@@ -1157,7 +1676,7 @@ mod tests {
         .await
         .expect("first model call should start");
         assert!(runtime
-            .steer_work_session("live-steer", "Focus on the parser first")
+            .steer_code_session("live-steer", "Focus on the parser first")
             .await
             .unwrap());
         let result = run.await.unwrap().unwrap();
@@ -1165,5 +1684,612 @@ mod tests {
         assert_eq!(result.response, "steering applied");
         assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
         assert!(saw_update.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Calls `bash` once, then reports what the tool result said.
+    struct ApprovalLlm {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ApprovalLlm {
+        async fn send_message(
+            &self,
+            _system: &str,
+            messages: Vec<Message>,
+            _tools: Option<Vec<ToolDefinition>>,
+        ) -> Result<MessagesResponse, MicroClawError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                return Ok(MessagesResponse {
+                    content: vec![ResponseContentBlock::ToolUse {
+                        id: "bash-1".into(),
+                        name: "bash".into(),
+                        input: serde_json::json!({"command": "echo in-run-ok"}),
+                        thought_signature: None,
+                    }],
+                    stop_reason: Some("tool_use".into()),
+                    usage: None,
+                });
+            }
+            let rendered = format!("{messages:?}");
+            let text = if rendered.contains("[approval_granted]") {
+                "saw grant"
+            } else if rendered.contains("[approval_denied]") {
+                "saw text denial"
+            } else if rendered.contains("denied this bash call") {
+                "saw denial"
+            } else if rendered.contains("in-run-ok") {
+                "saw output"
+            } else {
+                "saw nothing"
+            };
+            Ok(MessagesResponse {
+                content: vec![ResponseContentBlock::Text { text: text.into() }],
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+            })
+        }
+    }
+
+    async fn run_with_in_run_answer(session: &str, answer: Option<&str>) -> (String, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = runtime_with_llm(
+            directory.path(),
+            Box::new(ApprovalLlm {
+                calls: calls.clone(),
+            }),
+        );
+        let runtime = engine.into_embedded_runtime(CODE_CHANNEL, 1).unwrap();
+        let mut request = RunRequest::new("run the command");
+        request.session_id = Some(SessionId::new(session));
+        if answer.is_some() {
+            request.metadata.insert(
+                INTERACTIVE_APPROVALS_KEY.into(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        let mut run = runtime.agent(AgentProfile::default()).run(request);
+        let controller = run.controller();
+        let mut approvals = 0;
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while let Some(envelope) = run.next_event().await {
+                if let RuntimeEvent::ApprovalRequired { approval_id, .. } = envelope.event {
+                    approvals += 1;
+                    // Only the in-run request has a waiter; a deferral is
+                    // followed by the text-path card.
+                    if let Some(answer) = answer.filter(|_| approvals == 1) {
+                        controller
+                            .resolve_approval_confirmed(approval_id, answer)
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("run should finish");
+        let result = run.result().await.unwrap();
+        (result.final_text, approvals)
+    }
+
+    #[tokio::test]
+    async fn in_run_approval_continues_the_same_run() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let (text, approvals) = run_with_in_run_answer("in-run-approve", Some("1")).await;
+        assert_eq!(approvals, 1);
+        assert_eq!(text, "saw output");
+    }
+
+    #[tokio::test]
+    async fn in_run_denial_reaches_the_model_without_running_the_tool() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let (text, approvals) = run_with_in_run_answer("in-run-deny", Some("deny")).await;
+        assert_eq!(approvals, 1);
+        assert_eq!(text, "saw denial");
+    }
+
+    #[tokio::test]
+    async fn a_deferred_approval_ends_the_run_with_the_text_prompt() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let (text, approvals) = run_with_in_run_answer("in-run-defer", Some("defer")).await;
+        // The in-run request, then the text-path card that ends the run.
+        assert_eq!(approvals, 2);
+        assert!(text.contains("bash"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn without_the_opt_in_an_approval_still_ends_the_run() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let (text, approvals) = run_with_in_run_answer("text-approval", None).await;
+        assert_eq!(approvals, 1);
+        assert!(text.contains("bash"), "{text}");
+        assert!(!crate::approval_broker::is_registered(CODE_CHANNEL, 1));
+    }
+
+    /// A run without in-run approvals pauses; the next prompt in the same
+    /// session answers the card.
+    async fn answer_text_approval(session: &str, reply: &str) -> String {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = runtime_with_llm(
+            directory.path(),
+            Box::new(ApprovalLlm {
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+        );
+        let runtime = engine.into_embedded_runtime(CODE_CHANNEL, 1).unwrap();
+        for prompt in ["run the command", reply] {
+            let mut request = RunRequest::new(prompt);
+            request.session_id = Some(SessionId::new(session));
+            let mut run = runtime.agent(AgentProfile::default()).run(request);
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while run.next_event().await.is_some() {}
+            })
+            .await
+            .expect("run should finish");
+            let result = run.result().await.unwrap();
+            if prompt == reply {
+                return result.final_text;
+            }
+        }
+        unreachable!()
+    }
+
+    #[tokio::test]
+    async fn a_text_approval_reply_is_spelled_out_for_the_model() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        assert_eq!(answer_text_approval("text-approve", "1").await, "saw grant");
+    }
+
+    #[tokio::test]
+    async fn a_text_denial_reply_is_spelled_out_for_the_model() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        assert_eq!(
+            answer_text_approval("text-deny", "3").await,
+            "saw text denial"
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_fork_switch_models_and_compact() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = runtime_with_fake_llm(directory.path());
+        runtime
+            .run(
+                HeadlessRunRequest::code("first".into(), Some("orig".into()), "r1".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        runtime.fork_session("orig", "copy").await.unwrap();
+        let copied = runtime.session_messages("copy", 10).unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!(copied[0].content, "first");
+        assert!(runtime.fork_session("orig", "copy").await.is_err());
+        assert!(runtime.fork_session("missing", "x").await.is_err());
+
+        let default_model = runtime.session_model(CODE_CHANNEL, "copy").await.unwrap();
+        assert_eq!(
+            runtime
+                .set_session_model(CODE_CHANNEL, "copy", Some("other-model"))
+                .await
+                .unwrap(),
+            "other-model"
+        );
+        assert_eq!(
+            runtime.session_model(CODE_CHANNEL, "orig").await.unwrap(),
+            default_model
+        );
+        assert_eq!(
+            runtime
+                .set_session_model(CODE_CHANNEL, "copy", None)
+                .await
+                .unwrap(),
+            default_model
+        );
+
+        let short = runtime
+            .compact_session(CODE_CHANNEL, "orig", 8, None)
+            .await
+            .unwrap();
+        assert_eq!(short.messages_before, short.messages_after);
+        assert!(runtime
+            .compact_session(CODE_CHANNEL, "never-ran", 8, None)
+            .await
+            .is_err());
+    }
+
+    /// Answers agent turns with a fixed reply and summarization requests
+    /// with a structured summary (or an error when `fail_summaries`).
+    struct SummarizingLlm {
+        summary_requests: Arc<std::sync::Mutex<Vec<String>>>,
+        fail_summaries: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for SummarizingLlm {
+        async fn send_message(
+            &self,
+            system: &str,
+            messages: Vec<Message>,
+            _tools: Option<Vec<ToolDefinition>>,
+        ) -> Result<MessagesResponse, MicroClawError> {
+            let text = if system == crate::context_window::SUMMARY_SYSTEM_PROMPT {
+                let request = messages
+                    .iter()
+                    .map(crate::agent_engine::message_to_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.summary_requests.lock().unwrap().push(request);
+                if self.fail_summaries {
+                    return Err(MicroClawError::LlmApi("summarizer down".into()));
+                }
+                "## Goal and constraints\nSUMMARY-OK".to_string()
+            } else {
+                "done".to_string()
+            };
+            Ok(MessagesResponse {
+                content: vec![ResponseContentBlock::Text { text }],
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+            })
+        }
+    }
+
+    async fn run_turns(runtime: &HeadlessRuntime, session: &str, prompts: &[String]) {
+        for (index, prompt) in prompts.iter().enumerate() {
+            runtime
+                .run(
+                    HeadlessRunRequest::code(
+                        prompt.clone(),
+                        Some(session.into()),
+                        format!("{session}-{index}"),
+                    ),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    fn stored_session(runtime: &HeadlessRuntime, session: &str) -> Vec<Message> {
+        let chat_id = runtime
+            .state
+            .db
+            .find_chat_id(HEADLESS_CHANNEL, &format!("headless:{session}"))
+            .ok()
+            .flatten()
+            .expect("session chat");
+        let (json, _) = runtime.state.db.load_session(chat_id).unwrap().unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_summarizes_with_focus_and_keeps_user_words() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = runtime_with_llm(
+            directory.path(),
+            Box::new(SummarizingLlm {
+                summary_requests: requests.clone(),
+                fail_summaries: false,
+            }),
+        );
+        let mut prompts = vec!["Rule: always use pnpm, never npm.".to_string()];
+        prompts.extend((0..5).map(|i| format!("step {i}")));
+        run_turns(&runtime, "long", &prompts).await;
+
+        let usage = runtime.context_usage(CODE_CHANNEL, "long").await.unwrap();
+        assert_eq!(usage.conversation.messages, 12);
+        assert!(usage.window > 0 && usage.auto_compact_threshold > 0);
+
+        let compaction = runtime
+            .compact_session(CODE_CHANNEL, "long", 2, Some("the package manager"))
+            .await
+            .unwrap();
+        assert_eq!(compaction.method, "summarized");
+        assert!(compaction.messages_after < compaction.messages_before);
+        let request = requests.lock().unwrap().last().cloned().unwrap();
+        assert!(request.contains("the package manager"), "{request}");
+        assert!(request.contains("## Goal and constraints"));
+
+        let stored = stored_session(&runtime, "long");
+        let first = crate::agent_engine::message_to_text(&stored[0]);
+        assert!(first.starts_with(crate::context_window::SUMMARY_MARKER));
+        assert!(first.contains("SUMMARY-OK"));
+        assert!(first.contains("always use pnpm, never npm."), "{first}");
+
+        // A second compaction builds on the first summary.
+        run_turns(
+            &runtime,
+            "long",
+            &["step 9".to_string(), "step 10".to_string()],
+        )
+        .await;
+        runtime
+            .compact_session(CODE_CHANNEL, "long", 2, None)
+            .await
+            .unwrap();
+        let request = requests.lock().unwrap().last().cloned().unwrap();
+        assert!(request.contains("The summary so far"), "{request}");
+        assert!(request.contains("SUMMARY-OK"));
+    }
+
+    #[tokio::test]
+    async fn handoff_seeds_a_new_session_from_a_focused_summary() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = runtime_with_llm(
+            directory.path(),
+            Box::new(SummarizingLlm {
+                summary_requests: requests.clone(),
+                fail_summaries: false,
+            }),
+        );
+        run_turns(
+            &runtime,
+            "src",
+            &["Use tabs in the Makefile.".to_string(), "step".to_string()],
+        )
+        .await;
+        runtime
+            .handoff_session(CODE_CHANNEL, "src", "next", "add a release target")
+            .await
+            .unwrap();
+        let request = requests.lock().unwrap().last().cloned().unwrap();
+        assert!(request.contains("add a release target"));
+        let seeded = stored_session(&runtime, "next");
+        assert_eq!(seeded.len(), 2);
+        let text = crate::agent_engine::message_to_text(&seeded[0]);
+        assert!(
+            text.contains("## Next task\nadd a release target"),
+            "{text}"
+        );
+        assert!(text.contains("Use tabs in the Makefile."));
+        // The source session is unchanged and the target cannot be reused.
+        assert_eq!(stored_session(&runtime, "src").len(), 4);
+        assert!(runtime
+            .handoff_session(CODE_CHANNEL, "src", "next", "again")
+            .await
+            .is_err());
+    }
+
+    /// Saves a checkpoint, takes a useless step, rewinds with a note, then
+    /// answers; records the messages it was shown on its last call.
+    struct RewindingLlm {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        last_seen: Arc<std::sync::Mutex<Vec<Message>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RewindingLlm {
+        async fn send_message(
+            &self,
+            _system: &str,
+            messages: Vec<Message>,
+            _tools: Option<Vec<ToolDefinition>>,
+        ) -> Result<MessagesResponse, MicroClawError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.last_seen.lock().unwrap() = messages;
+            let tool = |id: &str, name: &str, input: serde_json::Value| MessagesResponse {
+                content: vec![ResponseContentBlock::ToolUse {
+                    id: id.into(),
+                    name: name.into(),
+                    input,
+                    thought_signature: None,
+                }],
+                stop_reason: Some("tool_use".into()),
+                usage: None,
+            };
+            Ok(match call {
+                0 => tool("n1", "context_note", serde_json::json!({"note": "start"})),
+                1 => tool("g1", "glob", serde_json::json!({"pattern": "**/*.nothing"})),
+                2 => tool(
+                    "r1",
+                    "rewind_context",
+                    serde_json::json!({"checkpoint": "cp-1", "note": "glob found nothing"}),
+                ),
+                _ => MessagesResponse {
+                    content: vec![ResponseContentBlock::Text {
+                        text: "done".into(),
+                    }],
+                    stop_reason: Some("end_turn".into()),
+                    usage: None,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rewind_context_drops_steps_after_the_checkpoint() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let last_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut runtime = runtime_with_llm(
+            directory.path(),
+            Box::new(RewindingLlm {
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                last_seen: last_seen.clone(),
+            }),
+        );
+        Arc::get_mut(&mut runtime.state)
+            .unwrap()
+            .config
+            .context_tools = true;
+        let result = runtime
+            .run(
+                HeadlessRunRequest::code("find it".into(), Some("rw".into()), "rw-1".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(result.response.contains("done"), "{}", result.response);
+        let seen = last_seen.lock().unwrap().clone();
+        let text: Vec<String> = seen
+            .iter()
+            .map(crate::agent_engine::message_to_text)
+            .collect();
+        let joined = text.join("\n");
+        assert!(
+            !joined.contains("[tool_use: glob("),
+            "the glob step should be gone: {joined}"
+        );
+        assert!(
+            joined.contains("Note from your later self: glob found nothing"),
+            "{joined}"
+        );
+        assert!(joined.contains("Checkpoint cp-1 saved"));
+    }
+
+    #[tokio::test]
+    async fn an_attached_image_reaches_the_model() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let last_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = runtime_with_llm(
+            directory.path(),
+            Box::new(RewindingLlm {
+                // Starting past the scripted tool calls: answer directly.
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(3)),
+                last_seen: last_seen.clone(),
+            }),
+        );
+        let mut request =
+            HeadlessRunRequest::code("what is this?".into(), Some("img".into()), "img-1".into());
+        request.image = Some(("iVBORw==".into(), "image/png".into()));
+        runtime.run(request, None).await.unwrap();
+        let seen = last_seen.lock().unwrap().clone();
+        let has_image = seen.iter().any(|m| match &m.content {
+            microclaw_core::llm_types::MessageContent::Blocks(blocks) => blocks.iter().any(|b| {
+                matches!(b, microclaw_core::llm_types::ContentBlock::Image { source } if source.media_type == "image/png")
+            }),
+            microclaw_core::llm_types::MessageContent::Text(_) => false,
+        });
+        assert!(has_image, "{seen:?}");
+        assert_eq!(
+            image_from_metadata(&std::collections::BTreeMap::from([(
+                IMAGE_KEY.to_string(),
+                serde_json::json!({"media_type": "image/png", "data": "x"})
+            )])),
+            Some(("x".to_string(), "image/png".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_summaries_fall_back_to_a_digest_instead_of_dropping_history() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = runtime_with_llm(
+            directory.path(),
+            Box::new(SummarizingLlm {
+                summary_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_summaries: true,
+            }),
+        );
+        let mut prompts = vec!["Never touch the public API.".to_string()];
+        prompts.extend((0..4).map(|i| format!("step {i}")));
+        run_turns(&runtime, "fb", &prompts).await;
+        let compaction = runtime
+            .compact_session(CODE_CHANNEL, "fb", 2, None)
+            .await
+            .unwrap();
+        assert_eq!(compaction.method, "fallback");
+        let first = crate::agent_engine::message_to_text(&stored_session(&runtime, "fb")[0]);
+        assert!(first.contains("Never touch the public API."), "{first}");
+        assert!(first.contains("mechanical digest"), "{first}");
+    }
+
+    #[tokio::test]
+    async fn sessions_compact_automatically_by_tokens() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_llm(
+            directory.path(),
+            Box::new(SummarizingLlm {
+                summary_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_summaries: false,
+            }),
+        );
+        {
+            let config = &mut Arc::get_mut(&mut runtime.state).unwrap().config;
+            config.max_session_messages = 0;
+            config.model_context_window = 6_000;
+            config.max_tokens = 500;
+            config.compact_keep_recent_tokens = 300;
+        }
+        // Each prompt is ~500 tokens; the window fills after a few turns.
+        let prompts: Vec<String> = (0..8)
+            .map(|i| format!("turn {i}: {}", "lorem ipsum dolor ".repeat(110)))
+            .collect();
+        run_turns(&runtime, "auto", &prompts).await;
+        let stored = stored_session(&runtime, "auto");
+        assert!(
+            crate::context_window::is_summary_message(&stored[0]),
+            "expected an automatic summary, got {} messages",
+            stored.len()
+        );
+        assert!(stored.len() < 16);
+    }
+
+    #[tokio::test]
+    async fn session_checkpoints_restore_the_workspace() {
+        let _guard = RUNTIME_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_fake_llm(directory.path());
+        Arc::get_mut(&mut runtime.state)
+            .unwrap()
+            .config
+            .checkpoints_enabled = true;
+        let workspace = directory.path().join("shared");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let first = runtime
+            .checkpoint_session(CODE_CHANNEL, "cp", "start")
+            .await
+            .unwrap()
+            .unwrap();
+        // Nothing changed: the same checkpoint comes back.
+        let again = runtime
+            .checkpoint_session(CODE_CHANNEL, "cp", "again")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.commit, first.commit);
+
+        std::fs::write(workspace.join("a.txt"), "two").unwrap();
+        std::fs::write(workspace.join("b.txt"), "new").unwrap();
+        let before = runtime
+            .restore_session_checkpoint(CODE_CHANNEL, "cp", &first.commit)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "one"
+        );
+        assert!(!workspace.join("b.txt").exists());
+        // The state before the restore was kept and can be restored too.
+        runtime
+            .restore_session_checkpoint(CODE_CHANNEL, "cp", &before.commit)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "two"
+        );
+        assert!(workspace.join("b.txt").exists());
+        assert!(
+            runtime
+                .session_checkpoints(CODE_CHANNEL, "cp", 10)
+                .await
+                .unwrap()
+                .len()
+                >= 3
+        );
     }
 }
