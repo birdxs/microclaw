@@ -40,12 +40,6 @@ If glibc is too old, either run on a supported release (Ubuntu 24.04 / AlmaLinux
 curl -fsSL https://microclaw.org/install.sh | bash
 ```
 
-For the full variant (adds Matrix channel support):
-
-```sh
-curl -fsSL https://microclaw.org/install.sh | bash -s -- --full
-```
-
 The installer only installs prebuilt GitHub release binaries.
 It does not fall back to Homebrew or Cargo automatically.
 
@@ -56,12 +50,6 @@ Install using PowerShell:
 
 ```powershell
 iwr https://microclaw.org/install.ps1 -UseBasicParsing | iex
-```
-
-For the full variant (adds Matrix channel):
-
-```powershell
-& ([scriptblock]::Create((iwr https://microclaw.org/install.ps1 -UseBasicParsing).Content)) -Full
 ```
 
 What this script does:
@@ -154,11 +142,8 @@ brew tap microclaw/tap
 brew install microclaw
 ```
 
-For the full variant (adds Matrix channel support):
-
-```sh
-brew install microclaw-full
-```
+The `microclaw-full` formula was retired in 0.28.0, when the Matrix channel
+was removed; `brew update` moves existing installs to `microclaw`.
 
 ## Docker image
 
@@ -229,19 +214,13 @@ Copy the binary somewhere on your PATH:
 cp target/release/microclaw /usr/local/bin/
 ```
 
-The default build includes all channels except Matrix (MCP is included by default). To add Matrix support:
-
-```sh
-cargo build --release --features full
-```
-
-`full` enables `channel-matrix`. See [Configuration](./configuration) for feature details.
+The default build includes every channel and MCP. See [Configuration](./configuration) for the optional features.
 
 ## Run from source (dev)
 
 Runtime boot behavior:
 - starts scheduler
-- starts configured adapters (Telegram/Discord/Slack/Feishu/IRC/Web)
+- starts configured adapters (Telegram/Discord/Slack/Feishu/webhook/Web)
 - can run without Telegram when other channels are enabled
 
 ```sh
@@ -291,16 +270,12 @@ channels:
 #   feishu:
 #     accounts:
 #       main: { app_id: "...", app_secret: "..." }
-#   irc:
-#     server: "irc.example.com"
-#     nick: "microclaw"
-#     channels: "#general"
 web_enabled: true
 ```
 
 Use `microclaw help` (or `cargo run -- help`) for CLI usage.
 
-For full Telegram / Discord / Slack / Feishu / Weixin / IRC onboarding (token provisioning, connection setup, verification), see [Channel Setup](./channel-setup).
+For full Telegram / Discord / Slack / Feishu / webhook onboarding (token provisioning, connection setup, verification), see [Channel Setup](./channel-setup).
 
 The interactive setup wizard supports provider/model selection (including `ollama`) and uses sensible defaults with Enter-to-confirm prompts.
 

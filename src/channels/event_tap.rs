@@ -93,11 +93,6 @@ pub fn estimate_percent(
     explicit.map(|p| p.min(100)).unwrap_or(estimated).max(floor)
 }
 
-/// One-line progress text from the tap's view of the turn.
-pub fn progress_text(iteration: usize, last_tool: Option<&str>) -> String {
-    progress_text_rich(iteration, last_tool, None, 0)
-}
-
 /// Progress line with an optional percent bar and live sub-agent count.
 pub fn progress_text_rich(
     iteration: usize,
@@ -121,6 +116,12 @@ pub fn progress_text_rich(
 /// Terminal text the progress message is edited to when the turn completes.
 pub fn progress_done_text() -> &'static str {
     "✅ Done — reply below."
+}
+
+/// Terminal text when the turn stopped to ask for a tool approval: the work
+/// is not done, it waits for the answer below.
+pub fn progress_awaiting_approval_text() -> &'static str {
+    "⏸ Waiting for your approval below."
 }
 
 /// Optional behaviors layered on the tap. `Default` is a bare pass-through.
@@ -228,7 +229,7 @@ impl EventTap {
                         ..
                     } => {
                         if let Some(cb) = on_diff.as_ref() {
-                            cb(microclaw_core::diff::format_diff_chat_message(
+                            cb(microclaw::protocol::diff::format_diff_chat_message(
                                 path, diff, *added, *removed,
                             ))
                             .await;
@@ -274,7 +275,12 @@ impl EventTap {
             }
             if emitted {
                 if let Some((_, emit)) = progress.as_ref() {
-                    emit(progress_done_text().to_string(), true).await;
+                    let text = if result.approval_requested {
+                        progress_awaiting_approval_text()
+                    } else {
+                        progress_done_text()
+                    };
+                    emit(text.to_string(), true).await;
                 }
             }
             result
@@ -327,6 +333,18 @@ pub fn progress_updates_settings(
         .and_then(|m| m.get(serde_yaml::Value::String("progress_updates".into())))
         .and_then(|v| v.as_mapping())
     else {
+        // Feishu's older `show_progress: true` switch asked for progress in
+        // topic threads; it now turns on the shared heartbeat.
+        let legacy_show_progress = config
+            .channels
+            .get(channel)
+            .and_then(|v| v.get("show_progress"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if legacy_show_progress {
+            out.enabled = true;
+            out.groups = true;
+        }
         return out;
     };
     let get_bool = |k: &str| {
@@ -359,7 +377,7 @@ pub fn progress_updates_settings(
 
 /// User-facing acknowledgement text for a `MidTurnInjection` event.
 ///
-/// Kept here (rather than `microclaw-core::text`) because it is only used by
+/// Kept here (rather than `microclaw::protocol::text`) because it is only used by
 /// channel-side progress acks today. If more channels grow localized copy this
 /// can move into a shared `text` module.
 pub fn mid_turn_injection_ack_text(count: usize) -> String {
@@ -503,6 +521,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_turn_that_stops_for_approval_does_not_say_done() {
+        use std::sync::Mutex;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let last: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let last_in = last.clone();
+        let emit: ProgressEmit = Box::new(move |text, _terminal| {
+            let last = last_in.clone();
+            Box::pin(async move {
+                *last.lock().unwrap() = text;
+            })
+        });
+        let cfg = ProgressConfig {
+            min_turn_secs: 0,
+            interval_secs: 3600,
+        };
+        let mut tap = EventTap::spawn_with_progress(rx, None, Some((cfg, emit)));
+        tx.send(AgentEvent::Iteration { iteration: 1 }).unwrap();
+        tx.send(AgentEvent::ApprovalRequired {
+            approval_id: "a1".into(),
+            tool: "bash".into(),
+            preview: None,
+            options: Vec::new(),
+            advisory: Default::default(),
+        })
+        .unwrap();
+        drop(tx);
+        while tap.replay_rx.recv().await.is_some() {}
+        let result = tap.join.await.unwrap();
+        assert!(result.approval_requested);
+        assert_eq!(*last.lock().unwrap(), progress_awaiting_approval_text());
+    }
+
+    #[tokio::test]
     async fn short_turns_stay_silent() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -531,10 +582,10 @@ mod tests {
     #[test]
     fn progress_text_prefers_tool_name() {
         assert_eq!(
-            progress_text(3, Some("web_search")),
+            progress_text_rich(3, Some("web_search"), None, 0),
             "⏳ Working — step 3, using `web_search`…"
         );
-        assert_eq!(progress_text(1, None), "⏳ Working — step 1…");
+        assert_eq!(progress_text_rich(1, None, None, 0), "⏳ Working — step 1…");
     }
 
     #[test]

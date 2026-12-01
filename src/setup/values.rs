@@ -1,9 +1,5 @@
 use super::*;
 
-pub(crate) fn dynamic_channel_uses_minimal_setup(channel: &str) -> bool {
-    channel == "weixin"
-}
-
 pub(crate) fn effective_dynamic_slot_field_value<F>(
     channel: &str,
     slot: usize,

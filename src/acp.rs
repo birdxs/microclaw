@@ -20,9 +20,9 @@ use agent_client_protocol::{
     ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     ToolKind,
 };
-use microclaw_engine::channel::ConversationKind;
-use microclaw_engine::channel_adapter::{ChannelAdapter, ChannelRegistry};
-use microclaw_engine::storage::db::{call_blocking, Database, StoredMessage};
+use microclaw::engine::channel::ConversationKind;
+use microclaw::engine::channel_adapter::{ChannelAdapter, ChannelRegistry};
+use microclaw::engine::storage::db::{call_blocking, Database, StoredMessage};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -516,13 +516,13 @@ impl AcpEventMapper {
                     .iter()
                     .map(|step| {
                         let status = match step.status {
-                            microclaw_core::runtime_event::RuntimePlanStepStatus::Completed => {
+                            microclaw::protocol::runtime_event::RuntimePlanStepStatus::Completed => {
                                 PlanEntryStatus::Completed
                             }
-                            microclaw_core::runtime_event::RuntimePlanStepStatus::InProgress => {
+                            microclaw::protocol::runtime_event::RuntimePlanStepStatus::InProgress => {
                                 PlanEntryStatus::InProgress
                             }
-                            microclaw_core::runtime_event::RuntimePlanStepStatus::Pending => {
+                            microclaw::protocol::runtime_event::RuntimePlanStepStatus::Pending => {
                                 PlanEntryStatus::Pending
                             }
                         };
@@ -589,8 +589,9 @@ fn available_commands() -> Vec<AvailableCommand> {
     vec![
         AvailableCommand::new("/status", "Show current provider and model status."),
         AvailableCommand::new("/usage", "Show token usage for this session."),
+        AvailableCommand::new("/timezone", "Show or set this chat's timezone."),
         AvailableCommand::new("/skills", "List installed skills."),
-        AvailableCommand::new("/reload-skills", "Reload skills from disk."),
+        AvailableCommand::new("/reload-skills", "Re-check installed skills."),
         AvailableCommand::new("/archive", "Archive the current session transcript."),
         AvailableCommand::new("/reset", "Clear session state and chat history."),
         AvailableCommand::new("/clear", "Clear session state but keep scheduled tasks."),

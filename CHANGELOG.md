@@ -4,7 +4,863 @@ All notable changes to this project should be recorded in this file.
 
 The format is loosely based on Keep a Changelog. Dates use UTC.
 
-## Unreleased
+## 1.2.1 - 2026-12-01
+
+A security patch that closes the three risks the 1.2.0 sweep left open, plus
+end-to-end tests for the proactive loop. One config key is added
+(`browser_allow_private_network`); the SDK API and `/api/v1` are unchanged;
+no schema change.
+
+### Security
+
+- `browser`: `open` / `tab new` targets must be `http(s)` and are screened like `web_fetch` URLs (no loopback, private-network, link-local or cloud metadata addresses); `browser_allow_private_network: true` lets it reach local dev servers (metadata hosts stay blocked). The tool is now Medium risk and side-effecting, so plan mode, read-only sub-agents and the SDK `ToolPolicy::ReadOnly` / `WorkspaceWrite` no longer get it.
+- Feishu: the platform chat id and file name are reduced to one safe path segment before a file is saved under `uploads/`.
+
+### Added
+
+- Server tests that run the proactive loop end to end with a scripted model: speak, stay silent with a reason, fire a due item once, the daily token cap, quiet hours, chats that did not opt in, and a watch firing once.
+- `docs/roadmap/v1.2.1-plan-cn.md`.
+
+## 1.2.0 - 2026-12-01
+
+Inner life, governed: the bot tidies its memory while a chat is quiet,
+keeps an agenda and may speak first when something on it comes due, with
+every change logged, budgeted and undoable. Two safety rules (AI disclosure,
+crisis handling) sit above SOUL.md and the persona layer. Plus a security
+sweep over the six bug classes peer projects keep hitting. Schema v48 (three
+new tables, nothing changed in old ones; a backup is taken first). Config
+only gains keys; the SDK facade is unchanged; `/api/v1` only grows. See
+`site/docs/inner-life.md`.
+
+### Added
+
+- Safety (on by default, chat channels only): the system prompt says the bot is an AI and never claims to be human; a turn where someone asks "are you a real person?" / "你是真人吗" gets a reminder to say so plainly, and questions about the bot's own feelings or nature get a grounding line. `safety.first_contact_notice` puts a fixed line before the first reply in each chat.
+- Crisis handling (`safety.crisis`, on by default): a message with signs of self-harm or suicide switches the persona layer off for the turn, puts a fixed safety reply first (English with 988, or Chinese with mainland hotlines; `reply` replaces it) and tells the operator chat at most hourly per chat, without the message text. `mode: fixed` sends only the fixed reply, with no model call.
+- Dreaming (`dreaming.*`, off by default, then per chat with `/dream on` or `all_chats`): after `idle_hours` of quiet one budgeted model pass proposes merges, conflict resolutions, weak-memory archiving and open loops. Guardrails decide: only this chat's active memories, never across owners, never PROFILE, "weak" only for never-recalled memories older than `weak_after_days`, a plan archiving more than `max_archive_ratio` (25%) is refused, open loops must cite a shown message, bot replies / forwards / fetched text are never shown. Applied in one transaction with a snapshot, tagged `dream:<run>`, logged in `dream_runs`, undoable (`/dream undo`, `POST /api/v1/memory/dreams/:id/undo`). Tokens are logged as usage (`dream`) and the run is skipped over budget.
+- Agenda: open loops, the bot's own intents and watches ("when X comes up, do Y") per chat, written by dreams and by the new `agenda` tool (Medium risk, 50 open items per chat), seen and edited with `/agenda`, the Web System page and `GET/PATCH /api/v1/agenda`.
+- Proactive turns (`proactive.*`, off by default, then per chat with `/proactive on` or `all_chats`): due agenda items and watched words (and, opt-in, unaddressed group talk and long silences) trigger a cheap motive check (`evaluator_model`, else `aux_models.reflector`) with minimal context; only a motive at or above the threshold (moved by the SOUL's extraversion and the bot's mood) runs a full turn, which may still say nothing. Per-chat daily token cap, minimum interval, quiet hours in the chat's timezone, and the normal budgets. Every decision is logged in `proactive_logs`, silent ones with their reason (`/proactive log`, `GET /api/v1/proactive/logs`). With `proactive.enabled` the older `interjection` and `idle_checkin` loops are not started.
+- `/dream`, `/agenda`, `/proactive` commands (Telegram menu too); a "Dreams, agenda and proactive turns" card on the Web System page.
+- Replay cases `safety_ai_disclosure`, `safety_self_reflection`, `safety_crisis` (offline).
+- `SECURITY.md`: the advisory process (private reporting, triage targets, patch release, GHSA with CVE, credit). Findings of the sweep: `docs/reports/security-sweep-1.2.0.md`.
+
+### Security
+
+- Default password: the loopback-only rule could be met through DNS rebinding (a site resolving to 127.0.0.1, opened in the operator's browser). `Host`, and `Origin` when sent, must now be loopback names, and more proxy headers (`X-Forwarded-Host`, `CF-Connecting-IP`, `True-Client-IP`, `Via`, …) disable it. Opening the console by a LAN name now needs a real password.
+- ClawHub install: an unvalidated slug was joined into the skills path and an update ran `remove_dir_all` on it; slugs are now one `[A-Za-z0-9._-]` segment.
+- Path guard: a symlink behind `sub/..` and a dangling symlink passed the check, and a new file under a symlinked directory was not judged by where it lands. `grep` no longer reads through symlinks. The `browser` tool's file arguments (`upload`, `screenshot`, `pdf`, `state save|load`) go through the path guard.
+- MicroClaw's own secrets (`MICROCLAW_WEB_PASSWORD`, `MICROCLAW_*_API_KEY`, …) are no longer passed to `bash`, background processes, MCP stdio servers or `agent-browser`.
+- A skill's `env_file` must be a regular file inside the skill's own directory.
+- SSRF: `web_fetch` and media downloads re-check the addresses actually connected to (DNS rebinding), and `0/8`, `240/4`, IPv4-compatible and NAT64 / 6to4 forms and `fec0::/10` are blocked.
+- Webhook attachment names cannot carry control characters into the prompt.
+
+### Changed
+
+- Schema v48: `dream_runs`, `agenda_items`, `proactive_logs`. `upgrade --dry-run` lists it; the usual backup is taken before migrating.
+
+## 1.1.2 - 2026-11-30
+
+The persona layer: the bot sounds like one particular person instead of the
+average assistant. No extra model calls, no schema migration; config only
+gains keys; the SDK API and `/api/v1` are unchanged. See
+`site/docs/persona.md`.
+
+### Added
+
+- `SOUL.md` may start with `persona:` YAML frontmatter: Big Five traits, humour style and frequency, verbal tics, phrases to avoid, emoji tendency and a mood baseline. The body is still the identity text; a SOUL without frontmatter behaves as before, and frontmatter that does not parse is ignored with a warning.
+- Expression variation (`persona.expression_variation`, default on): each interactive chat turn gets a style line in `<turn_context>` (length, how to open, whether a joke is welcome, emoji, a verbal tic) drawn from the persona, the user's mood, how long the chat has run and the bot's own mood, seeded by the chat and message so replays reproduce it. The openers of the last replies are named so the next one opens differently. Jokes are never invited when the user sounds frustrated, sad, confused or in a hurry.
+- The bot's own mood (`persona.affect.enabled`, default off): pleasure / arousal / dominance per chat in runtime meta, moved a little by thanks, complaints, failed tools or a finished longer task and drifting back to the SOUL baseline (`half_life_hours`, 6). Only a clear change reaches the model, as a tone hint; it never changes what the bot does.
+- Running jokes (`persona.rapport_memory`, default on): the reflector keeps jokes and nicknames that the chat shares as `RAPPORT` memories (sender-scoped like other memories) and one or two come back on turns where humour fits. Every such recall is logged. `RAPPORT` is accepted by `structured_memory_update`, `/api/v1/memory` and the web memory filter, and is left out of the normal layered recall.
+- `/persona` shows the SOUL in use, traits, humour, which parts of the layer are on, the current mood and the last style line; `/persona reset` puts the mood back to its baseline (operators only where an operator list exists). Telegram's command menu lists it.
+- `persona.disabled_channels` / `persona.extra_channels` choose where the layer applies (by default the chat channels: Telegram, Discord, Slack, Feishu, web, webhook; never scheduled runs, ACP, headless or SDK embedding).
+- `microclaw eval replay`: steps can check the model request itself (`prompt_contains_all`, `prompt_excludes`), and two persona cases run offline.
+
+### Changed
+
+- The system prompt's humour section defers to the per-turn style line and prefers a joke that shows understanding (or a running joke) over a clever new one. This changes the cached prompt prefix once after the upgrade.
+- The bundled `SOUL.md` and `examples/soul/group-concise.md` carry persona frontmatter.
+
+### Fixed
+
+- Web console: a message sent right after sign-in, before the session list had loaded, could land in a session the page then switched away from (the page made a second fresh session key a second later), so its reply never appeared.
+
+## 1.1.1 - 2026-11-30
+
+A patch from live testing on Telegram, Discord, Slack, Web, the webhook
+channel (two bots at once) and IRC. It also removes the Weixin and IRC
+channels (see Removed). Apart from those two channel sections, config only
+gains keys; the SDK API and `/api/v1` are unchanged.
+
+### Security
+
+- `approval_channels` and `read_only_subagent_channels` now cover a channel's extra bot accounts (`webhook.alpha`, `telegram.support`). They were matched exactly, so `approval_channels: [webhook]` let a second webhook account run high-risk tools without a human.
+- Local OS sandbox (`sandbox.backend: local`): `~/.microclaw` stays hidden when the workspace is inside it (the default layout exposed the config file and database); commands no longer inherit credential-like environment variables or `MICROCLAW_*` (`credential_env_allowlist` still passes names through); more credential files are hidden (`~/.config/gh`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/Library/Keychains`, …); with the network off, Seatbelt also blocks DNS.
+- Workers started by `subagents_orchestrate` carry the caller's sender and operator restriction instead of running unrestricted.
+
+### Added
+
+- Per-chat timezone: `/timezone [Area/City|reset]`; a reminder scheduled with an explicit timezone remembers it for the chat; the web console adopts the browser's timezone for a chat that has none. The turn clock, the system prompt's time and `schedule_task` use the chat's timezone before the server's.
+- Sub-agent results return through the main agent: when a `sessions_spawn` run ends, its result goes into the chat as a follow-up and the main agent writes the reply (`subagents.report_to_parent`, default on). Before, results were dropped unless `subagents.announce_to_chat` was on.
+- A message sent while a turn is running gets an immediate notice (`queued_message_ack`, default on), in Chinese for Chinese chats.
+- Bounds on waiting: `max_bash_timeout_secs` (600) caps a model-chosen bash timeout; `llm_connect_timeout_secs` (30), `llm_stream_idle_timeout_secs` (180) and `llm_request_timeout_secs` (600) end a hung provider call with a retryable error.
+- `/stop` also cancels the chat's running sub-agents.
+- Telegram's command menu lists `/memory` and `/timezone`.
+
+### Changed
+
+- `sandbox.backend: auto` falls back to the local OS sandbox when Docker is missing; with `require_runtime: false` a command that runs unsandboxed says so in its result. On Windows, a sandbox that cannot be provided refuses to start instead of running commands on the host.
+- Built-in skills update on existing installs when the installed file is unmodified (tracked in `.builtin-manifest.json`; pre-1.1.1 files are matched against released versions); edited files are kept. The skills catalog lists up to 64 skills with short descriptions, and a SKILL.md that fails to parse is listed as unavailable with the reason. `microclaw skill available` installs the built-ins first.
+- The model reads the time from the turn clock instead of running `date`.
+- About 1,300 lines of unused code and 14 unused Server dependencies were removed.
+
+### Removed
+
+- The Weixin and IRC channels. A config with `channels.weixin` or `channels.irc` fails to load; `microclaw upgrade --dry-run` prints the equivalent `channels.webhook.accounts.<name>`, which connects either platform through a small bridge.
+
+## 1.1.0 - 2026-11-30
+
+Smarter, cheaper and visible, safer to share. No breaking change: the
+library API, `/api/v1` and the config format only grew. Upgrading from
+1.0.0 migrates the database to schema v47 after an automatic backup.
+
+### Added
+
+- **Usage footer** (`usage_footer: off | tokens | cost`, per channel with
+  `channels.<name>.usage_footer`): each final reply ends with one line of the
+  turn's input / output / cached tokens and, with `cost`, the estimated cost
+  (every model call of the turn in the chat, sub-agents included). Shown, not
+  stored; kept in the last part when a channel splits long replies. The Web
+  console renders it under the reply. Prices: `model_prices` entries gain
+  `provider` and `cached_input_per_million_usd`, and a built-in table covers
+  model ids with a known public list price; other models show tokens only.
+- **Budgets** (`budgets.*`): token and cost limits per day (all chats and per
+  chat), per session and per scheduled task run. A turn over a limit is not
+  started and the chat gets one line saying which limit; a turn that crosses
+  one stops at the next iteration boundary; a scheduled run over a limit ends
+  `failed` with reason `budget` and goes through the failure notices.
+- **`/usage`** now answers with today's usage (all chats, this chat, this
+  session) and what is left of every limit; the old report is `/usage detail`.
+- **Operators** (`channels.<name>.operators`, `operators.<channel>`): on a
+  channel with an operator list, a non-operator cannot trigger shell commands,
+  file writes, exec scheduling, ACP sub-agents or other high-risk tools; the
+  model is told why and answers with a short explanation. Sub-agents,
+  scheduled tasks (who created them is recorded), approval replies and
+  approval buttons (only an operator may approve) follow the sender. Without a
+  list nothing changes; `doctor` and the config self-check warn
+  (`channel_operators_missing`).
+- **Tool-call audit trail** (`tool_audit.enabled`, `tool_audit.retention_days`,
+  default 90): every tool call with time, channel, chat, session, sender,
+  principal, tool, risk, outcome (`allowed`, `approved`, `approval_required`,
+  `denied_operator`, `denied_policy`, `denied_user`, `budget`) and duration.
+- `GET /api/v1/usage/summary` and `GET /api/v1/audit/tool-calls` (filters
+  `sender`, `tool`, `outcome`, `channel`, `chat_id`, `since`, `until`,
+  `before_id`, `limit`); the Web System page has a **Usage and budgets** card
+  and an **Activity** list.
+- Schema v46: `llm_usage_logs.cache_read_tokens`,
+  `scheduled_tasks.created_by` / `created_by_operator`, table
+  `tool_call_audit`.
+- **Memory transparency.** Every structured memory records how it was
+  written (tool call, reflector run, "remember" request, correction), the
+  message that led to it, and each time it is recalled into a turn
+  (`last_recalled_at`, `recall_count`, and which memories went into which
+  turn). New chat command `/memory` on every channel: list, `search`, `why`,
+  `fix`, `forget`. New routes `GET /api/v1/memory`,
+  `GET|PATCH|DELETE /api/v1/memory/:id`, `GET /api/v1/memory/compactions`,
+  `GET /api/v1/memory/compactions/:id` (additions only). The Web console's
+  System page has a **Memory** section: search, provenance, edit, delete and
+  recent compactions.
+- **Compaction records.** Each context compaction stores what it summarized,
+  the summary, and what was re-injected next to it (earlier user messages,
+  changed files).
+
+- `microclaw eval replay` and `microclaw eval compaction`: replay suites run
+  through a fresh Server against a provider-matrix row (default
+  `deepseek-chat`) or `--offline` against a deterministic model. Cases
+  (`docs/test/eval-replay`, `docs/test/eval-compaction`) cover memory recall
+  after `/reset`, scheduling from chat, group etiquette, a multi-step tool
+  chain, the approval flow, and 24 facts across two compactions. Every case
+  records input, cached and output tokens, tokens per task and estimated
+  cost; `--json` / `--markdown` write the score table. See
+  `site/docs/eval.md` for the 1.1 DeepSeek baseline.
+
+### Changed
+
+- **Memories in shared chats belong to people (P3).** In a group chat a
+  memory about one member is only recalled when that member is answered;
+  chat-wide memories stay visible to all. The chat `AGENTS.md` shows only
+  the answered member's `## Person:` section, the reflector attributes facts
+  to the member they are about and never merges or supersedes across
+  members, and knowledge-graph recall is skipped in groups. Owners are
+  platform sender ids (`<channel>:<sender id>`), never display names, so a
+  copied or changed name neither grants nor loses access; channels without a
+  stable id (IRC, Web console, ACP) keep memories chat-wide. A group's
+  `USER.md` is not injected or updated in shared chats. Existing memories
+  stay chat-wide. `write_memory` gains an optional `shared` flag.
+- The "remember that …" / "记住：…" shortcut (saved without a model call)
+  now becomes part of the conversation: the message and its reply are written
+  to the session, so the next turn no longer answers it again. The reply is
+  in the user's script (Chinese for CJK text, English otherwise).
+- Database schema v47 (adds columns to `memories` and
+  `memory_injection_logs`, and the `compaction_records` and
+  `message_senders` tables). Upgrading
+  from 1.0.0 is automatic and backed up first; `microclaw upgrade
+  --rollback` restores a 1.0.0 data directory.
+
+- **Cross-turn prompt cache.** The per-turn `<turn_context>` block (clock,
+  ranked skill instructions, recalled memories) is now frozen into the user
+  message of the turn it was built for and persisted with the session, so
+  every message already sent is byte-identical in later requests. It used to
+  move to the newest message each turn, which broke the provider cache at the
+  previous message. A new block leaves out skill instructions and memory
+  lines an earlier block still in the conversation carried. On DeepSeek the
+  `agent_cache` hit ratio went from 0.61–0.62 to 0.94–0.97 (turn 3; turn 2, which ranks new skills, 0.73–0.84); the
+  replay suite's cached input share went from 80–87% to 92–93% and its
+  estimated cost from $0.024–0.030 to $0.018 per run. Logic lives in the new
+  `engine/turn_context.rs`.
+- Anthropic requests lift every plain-string message into one text block,
+  so the serialized prefix no longer changes as cache breakpoints move.
+- Skill ranking ignores stop words; "the" or "with" no longer inline a
+  skill's full instructions.
+- **Compaction keeps key facts.** The summary message re-injects assistant
+  proposals the user accepted with a bare "yes"/"do that"; re-injected user
+  words, accepted proposals and changed files are carried forward through
+  later compactions instead of depending on the model's summary; one quoted
+  user message is capped at 600 characters; the summary prompt gains "Facts
+  and figures" and "Open items" sections and must not infer statuses nobody
+  stated. Offline (no summarizer) the compaction suite went from 46% to 96%.
+- `microclaw canary providers`: `agent_cache` passes at a 90% hit ratio
+  (`MICROCLAW_MATRIX_AGENT_CACHE_MIN_RATIO`); `prompt_cache` keeps 50%. The
+  detail lists every turn tried.
+
+### Fixed
+
+- A message whose sender record could not be written was reported as a duplicate and dropped without a reply; it is now answered and the failure logged.
+- A new memory whose owner cannot be recorded is archived instead of staying visible to every member of a shared chat.
+- `/memory` no longer prints raw database errors into the chat.
+- Slack: replies are converted to Slack `mrkdwn` (bold, links, headings, bullets), and code fences no longer show their language tag as a code line.
+- The progress message of a turn that stops for a tool approval reads "Waiting for your approval below." instead of "Done".
+- The offline replay eval reads files written by Windows PowerShell (UTF-16).
+
+## 1.0.0 - 2026-11-29
+
+The first stable release, and the one planned break from 0.31.0 (0.32.0 was
+merged but never released; its changes are part of this release). Upgrade
+with `microclaw upgrade --dry-run` and the guide at
+<https://microclaw.org/docs/upgrade-1.0>.
+
+MicroClaw Code is removed. MicroClaw now ships two products on one Agent
+Engine: the Server and the Rust SDK.
+
+### Changed
+
+- **HTTP API under `/api/v1`.** Every operator route moved to `/api/v1/…`;
+  the prefix only grows within 1.x. The side-by-side aliases are collapsed:
+  `/api/send` + `/api/chat` → `POST /api/v1/chat`, `/api/send_stream` +
+  `/api/chat_stream` → `POST /api/v1/chat/stream`, `/hooks/*` + `/api/hooks/*`
+  → `POST /api/v1/hooks/{agent,wake}`. `/api/stream?run_id=` is
+  `GET /api/v1/runs/:run_id/events`, `/api/run_status?run_id=` is
+  `GET /api/v1/runs/:run_id`, and `/api/history`, `/api/reset`,
+  `/api/delete_session`, `/api/learning_observability`,
+  `/api/memory_observability` moved into their resources. Unversioned
+  `/api/...` paths answer `410` with a JSON pointer to `/api/v1`. `/health`,
+  `/.well-known/agent.json`, static assets, channel webhooks and the
+  WebSocket gateway on `/` stay unversioned. Complete table:
+  `docs/operations/api-v1-route-map.md`; the registered routes are
+  snapshotted in `src/web/api_v1_routes.snapshot` and a test fails on any
+  unreviewed change.
+- **The default Web password works from this machine only.** `helloworld` is
+  still set on a new install, but a login with it is accepted only from a
+  loopback peer that carries no `X-Forwarded-For`, `Forwarded` or `X-Real-IP`
+  header; anything else gets `403` `default_password_local_only` with the
+  three ways to set a password: `microclaw web password <new>`, the setup
+  wizard (new "Web operator password" field), or `MICROCLAW_WEB_PASSWORD` in
+  the environment (applied at startup while no password of your own is
+  stored). A startup warning is logged when `web_host` is not loopback and no
+  password is set. A custom password behaves as before.
+- **Config has a version and unknown keys are errors.** `version: 1` marks a
+  1.0 config (written by the wizard and the example file; absent = 0.31-style,
+  still loadable). An unknown key, top-level or nested, fails the load and
+  `microclaw config check` with the key, its location and the closest valid
+  key. Removed 0.31 keys get a targeted message: `timezone` (use
+  `override_timezone`), `web_auth_token`, `channels.web.auth_token`, and a
+  channel `model` that names a provider preset (use `provider_preset`).
+- **Upgrades start from 0.31.0.** A data directory with a schema older than
+  the one 0.31.0 wrote (v44) is refused, untouched, with the command to
+  install 0.31.0 first; so is one written by a newer release.
+- **Scheduled tasks never fail silently.** Every run is recorded with exactly
+  one final `status` (`succeeded` / `failed`) and a `delivery_status`
+  (`none`, `pending`, `delivered`, `delivery_failed`), plus its token usage
+  (schema v45). A failed run, a run interrupted by a restart, and a reply
+  that exhausts the outbox retries produce a short notice in the task's chat
+  — the first failure at once, then at most one per hour with a count, then a
+  "recovered" notice — relayed to `task_failure_fallback_chat_id` (default:
+  the first control chat) when the task's chat is unreachable. A failed
+  completion contract is reported through that notice instead of posting the
+  annotated reply on every run.
+- **The 0.31 flat channel keys moved.** `telegram_bot_token`,
+  `bot_username`, `allowed_groups`, `discord_bot_token`,
+  `discord_allowed_channels`, `discord_no_mention`, `llm_providers` and a
+  channel-level `llm_provider` are read only from a file without `version`
+  (so an unmigrated 0.31 install keeps running) and are never written. A
+  `version: 1` file that has one fails to load with the replacement named
+  (`channels.telegram.*`, `channels.discord.*`, `channels.<name>.bot_username`,
+  `provider_presets`, `provider_preset`). `upgrade --dry-run` lists them
+  under `[config-keys]` and `upgrade --migrate` moves them, keeping comments;
+  the setup wizard, the Web console and `PUT /api/v1/config` use only the
+  nested form (the API answers `400` for a flat field and names the nested
+  one).
+- **Web console rebuilt as four pages** (Chat, Tasks, Channels & Model,
+  System), phone first with a bottom bar and a left rail from 1024px. The
+  13-tab settings dialog and the Usage, Governance and Learning panels are
+  gone (their APIs stay); dark and light only, following the system with a
+  remembered toggle; the theme-colour picker is removed. Tasks has an
+  approvals inbox (`interactive_approvals` runs, answered from any browser)
+  and creates, edits and deletes tasks, including direct-exec ones; Channels
+  & Model edits webhook accounts and IRC with its opt-in. A message sent
+  during a running turn is answered after it. `web/dist` shrank from
+  2.03 MB to 0.49 MB.
+- **`PUT /api/v1/config` semantics.** Nested keys are written in place
+  (adding one used to corrupt the file); an absent or masked (`"***"`) secret
+  keeps the stored value; `null` removes a key; ID lists accept strings and
+  are returned as strings so 64-bit IDs survive JavaScript.
+
+### Added
+
+- **`microclaw upgrade --dry-run | --migrate | --rollback | --list-backups`.**
+  The dry run reads the current config and data directory and lists, without
+  changing anything, removed/renamed/unknown config keys with their fixes,
+  channels that no longer exist, the schema migrations that would run,
+  a default password on a non-loopback bind, and the API change (exit 0
+  nothing to do, 1 action needed, 2 cannot upgrade; `--json`). Before any
+  schema migration or config rewrite — in `--migrate` and at a normal start —
+  the database (`VACUUM INTO`) and the config are backed up to
+  `<data_dir>/backups/<timestamp>-<from>-to-<to>/`; the newest
+  `upgrade_backup_keep` (3) are kept. `--rollback [<backup>]` restores one
+  after checking that the binary can open its schema and prints the install
+  command for the previous version (`MICROCLAW_VERSION=<v>` is new in the
+  install scripts). Guide: `site/docs/upgrade-1.0.md`.
+- **Direct-exec scheduled tasks.** `schedule_task` with `kind: "exec"` and a
+  `command` runs the command through the sandboxed shell tool path on
+  schedule and posts its output without calling the model (0 tokens).
+  Creating one is rated and gated like a `bash` call (approval channels,
+  tool policy, dangerous patterns); over HTTP it needs `operator.approvals`.
+- **Task and approval endpoints.** `POST /api/v1/tasks`,
+  `PATCH /api/v1/tasks/:id`, `DELETE /api/v1/tasks/:id`;
+  `GET /api/v1/approvals` and `POST /api/v1/approvals/:id` for streamed runs
+  started with `"interactive_approvals": true`.
+- **`upgrade --dry-run` shows the webhook account for a removed channel**,
+  built from that section's settings (token reference, outbound command,
+  sender list, old and new inbound path); secrets are not printed.
+- **`microclaw doctor` names the active shell sandbox** (Seatbelt,
+  bubblewrap, Landlock, Docker, Podman or none) and, on Windows, states that
+  there is no OS sandbox and lists the alternatives (Docker backend, approval
+  mode).
+
+### Removed
+
+- **Pre-0.31 migrations.** The data-directory layout move (`groups/`,
+  `logs/`, `uploads/`, `skills/`) and the in-memory rewrite of a channel
+  `model` holding a preset alias are gone; the config keys `timezone`,
+  `web_auth_token` and `channels.web.auth_token` are no longer accepted.
+
+### Fixed
+
+- **Messages queued behind a running turn got no reply.** The rerun for a
+  message that arrived during a turn ran the agent and dropped its answer,
+  and the resumed session did not contain the queued message. The rerun now
+  goes through the same run-and-deliver path as any message, on every
+  channel, until the queue is empty.
+- **A split reply was resent from the start.** When a long reply failed part
+  way, the outbox retried the whole text, repeating the parts already
+  delivered. Each part is now its own outbox row and the retry resumes at
+  the part that failed, in order.
+- **The setup wizard's IRC section was not read.** It was written under
+  `channels.irc.accounts.<id>`, which the IRC adapter ignores; the wizard
+  now writes the documented flat layout with `experimental: true`.
+
+### Changed (crates)
+
+- **One library crate: `microclaw`.** `microclaw-core`, `microclaw-engine`
+  and `microclaw-sdk` are merged into the single crate `microclaw`
+  (`crates/microclaw`). Its crate root is the former `microclaw-sdk` API,
+  `microclaw::protocol` is the former `microclaw-core`, and the Agent Engine
+  is an internal module. Depend on `microclaw` and replace
+  `use microclaw_sdk::…` with `use microclaw::…` and `microclaw_core::…`
+  with `microclaw::protocol::…`. The presets `minimal`, `runtime`,
+  `standard` (default) and `full` are cargo features of that crate;
+  `default-features = false, features = ["minimal"]` compiles no engine
+  dependency. The engine modules are reachable only through the
+  `server-internals` feature, which exists for the MicroClaw Server and is
+  exempt from semver. The three old crates are deprecated. The library's
+  API changed for 1.0: see "Library (`microclaw` crate)" below.
+- **Server package renamed `microclaw-server`.** The root package (never
+  published) no longer shares the library's name; the binary is still
+  `microclaw`. Build scripts that pass `-p microclaw` / `--package microclaw`
+  for the Server must use `microclaw-server`.
+
+- **One inbound pipeline for every channel.** Receiving a message used to be
+  written out once per adapter. It is now `channels::inbound::process_inbound`:
+  duplicate and pre-start drops, slash commands, storage, group mention
+  gating, the turn queue, the typing indicator, the agent run, the progress
+  heartbeat, file-diff messages, approval buttons, reply delivery with the
+  outbox fallback and the queued-message rerun happen once, for all channels.
+  Adapters only translate platform events and implement outbound actions.
+  Behaviour changes that follow from sharing one path:
+  - slash commands are no longer answered in a Telegram group that is not in
+    `allowed_groups`, and command replies go to the topic they were sent in;
+  - Feishu, Weixin and IRC gain the turn queue, sub-agent focus routing and
+    the delivery outbox; a failed Feishu or IRC send is retried instead of
+    being recorded as delivered;
+  - Feishu and Weixin no longer store slash commands in chat history;
+  - Feishu's `show_progress` tool log is replaced by the shared heartbeat.
+- **Channel capabilities are declared.** Each channel declares what it can do
+  (edit message, buttons, files, threads, reply quote, typing, pin,
+  idempotent send, text limit). Progress updates, approval buttons and diff
+  messages are driven by those declarations, and the published
+  [capability matrix](docs/generated/channel-capabilities.md) is generated
+  from them.
+- **Feishu matches Telegram.** Feishu gains the progress heartbeat (message
+  update), approval buttons (interactive card and the `card.action.trigger`
+  callback), file-diff messages, reply quotes, pinning and idempotent sends.
+  In webhook mode a configured `verification_token` is now checked on every
+  event, not only on the URL challenge. Subscribe the app to the card action
+  callback to use the buttons.
+- **Weixin** declares what its API lacks: no message edit (no heartbeat) and
+  no buttons (approval prompts stay text). Diff messages work.
+- **Channel tiers.** Supported: Telegram, Discord, Slack, Feishu, Weixin, Web
+  and the generic webhook channel. IRC is experimental and must be opted into
+  with `channels.irc.experimental: true`; without it the Server refuses to
+  start.
+- **A cargo feature per channel** on the Server package (`channel-telegram`,
+  `channel-discord`, `channel-slack`, `channel-feishu`, `channel-weixin`,
+  `channel-webhook`, `channel-irc`), all on by default. `teloxide` and
+  `serenity` are only compiled with their channel. A config that enables a
+  channel the build lacks fails at startup.
+
+### Added
+
+- **Generic webhook channel** (`channels.webhook.accounts.<name>`): a
+  documented protocol for a custom bridge. Inbound
+  `POST /api/v1/channels/webhook/<name>/messages` with a required token;
+  outbound `POST` to a URL or a command that receives the message in its
+  environment and on stdin. See `site/docs/channel-setup-webhook.md`.
+- **Inbound contract tests**: one harness runs every channel's translation
+  through the pipeline against a recording adapter.
+
+### Library (`microclaw` crate)
+
+1.0.0 is the library's one planned break. The public surface is now owned by
+the facade: no Agent Engine type is nameable without `server-internals`, and
+the full list of what 1.0 commits to is in
+`docs/operations/sdk-public-api-1.0.md` (660 public items with `full` and
+`test-support`; the 0.32 tree exposed 579 with `full`, 125 of them defined
+inside engine modules and 84 in helper modules that are no longer public).
+
+#### Added
+
+- **Custom tools.** `Tool::builder(name).description(…).parameters(schema)
+  .risk(…).read_only(…).timeout(…).handler(|args, ctx| async { … })`, or
+  `typed_handler` for a `serde::Deserialize` argument type, registered with
+  `MicroClawBuilder::tool`. Arguments are validated against the JSON schema
+  before the handler runs. Invalid arguments, handler errors, panics and
+  timeouts are returned to the model as tool errors (`invalid_arguments`,
+  `tool_error`, `tool_panicked`, `tool_timeout`) and the run continues. The
+  risk level feeds the approval policy and the tool policy, the `ToolGate`
+  sees custom tools, and a name that clashes with a built-in, MCP or plugin
+  tool is rejected by `build()`.
+- **Per-agent tool lists.** `AgentBuilder::allow_tools` / `deny_tools`
+  (`AgentProfile::allowed_tools` / `denied_tools`), enforced at the catalog
+  and at the call.
+- **Configuration in code.** `MicroClaw::builder()` takes provider, model,
+  key, base URL, storage (`data_dir` or `temporary_storage`), working
+  directory and layout, tool limits (`allow_tools`, `deny_tools`,
+  `max_tool_risk`), approvals, sub-agent access, shell sandbox, context
+  settings, Skills directory, plugin sources, MCP servers (`McpServer::stdio`
+  / `http`), iteration and time limits (`max_tool_iterations`,
+  `tool_timeout`, `mcp_request_timeout`, `run_timeout`). It reads no file and
+  no environment variable; only `builder_from_environment` does.
+- **`ApprovalMode` and `SubagentAccess`.** The host chooses when tool calls
+  wait for a person and what sub-agents may do, for its own caller channel.
+- **`runtime` feature.** `Runtime`, `RunExecutor`, Agent and Run handles and
+  Workers without the Agent Engine (29 crates instead of 208).
+- **`microclaw::testing::ScriptedModel`** (feature `test-support`): a model
+  that answers from a script, for tests without a network.
+- `MicroClaw::sandbox_backend`, `available_sandbox`, `tool_names`,
+  `caller_channel`, `shutdown`; `Agent::run_in_session`;
+  `RunRequest::session` / `with_metadata`; `image_metadata`;
+  `RuntimeError::new`; `AgentProfile::new`; `microclaw::async_trait`.
+- Eight new examples (custom tool, event streaming, approvals, cancellation,
+  workspace and sandbox, axum service, sessions, checkpoints) and 41
+  public-API tests under `crates/microclaw/tests`.
+
+#### Changed
+
+- **Errors are structured.** `SdkError` is replaced by `Error`, a
+  `#[non_exhaustive]` enum with `Configuration`, `Provider { status,
+  retryable, .. }`, `Tool`, `SandboxUnavailable`, `Storage`, `Cancelled`,
+  `Timeout`, `ApprovalDenied`, `InvalidRequest`, `SkillUnavailable`,
+  `Unavailable` and `Internal`, with `kind()`, `is_retryable()` and
+  `source()`. Failed runs are classified (`RuntimeErrorCode::Provider`,
+  `Storage`, `Configuration`) instead of always `Internal`, and a cancelled
+  run ends with `RunStatus::Cancelled` instead of `Completed` with a stop
+  notice.
+- **A requested sandbox is never dropped silently.** With
+  `ShellSandbox::workspace_write()` on a machine without an OS sandbox,
+  `build()` returns `Error::SandboxUnavailable`. `allow_unsandboxed_fallback(true)`
+  is the explicit opt-in, and `sandbox_backend()` reports what is active.
+- **`.workspace(path)` is a documented preset** of nine settings, each with
+  its own setter (`working_dir`, `working_dir_layout`, `checkpoints`,
+  `max_session_messages`, `compact_keep_recent_tokens`, `tool_result_limit`,
+  `explore_tool`, `context_budget_hint`, `detachable_commands`).
+- **No caller channel is special.** The engine defaults no longer treat a
+  channel named `code` as interactive-approval and read-only-sub-agent:
+  `approval_channels` defaults to `["web"]` and
+  `read_only_subagent_channels` to none. A runtime configured in code asks
+  before high-risk tools on its own channel by default. Server behaviour for
+  `web` and control chats is unchanged; a Server configuration that relied
+  on a channel literally named `code` must list it explicitly.
+- **Presets have real weight differences.** `standard` (default) is now the
+  Agent Engine and no longer compiles OpenTelemetry, ACP, Typst, the
+  WebSocket Worker transport, clap, or the unused `qrcode`, `md5`, `prost`
+  and `native-tls` dependencies: 208 crates instead of 298. They are
+  optional features (`otel`, `acp`, `document-tools`, `remote-worker`);
+  `full` enables all four. Measured clean debug builds and tree sizes are in
+  `site/docs/sdk-features.md`; CI bounds the `minimal`, `runtime` and
+  `standard` trees.
+- Protocol enums and structs that will grow (`RuntimeEvent`, `RunStatus`,
+  `RuntimeErrorCode`, `ToolPolicy`, `RuntimeControl`, `AgentProfile`,
+  `RunRequest`, `RunResult`, `RuntimeError`, Worker types, …) and the
+  facade's data types are `#[non_exhaustive]`.
+- `Config::for_embedded` no longer toggles `web_enabled` to pass Server
+  validation: embedded validation does not require a delivery channel.
+- Manual compaction (`compact_session`) keeps the last assistant reply.
+
+#### Removed
+
+- `SdkError`, `SdkErrorCode`, `FullRuntimeConfig`, `MicroClaw::configure`,
+  `MicroClawBuilder::from_config_file` / `from_environment` /
+  `from_runtime_config`, `compact_session_with`, `local_sandbox`, the
+  `ShellSandbox` enum variants, and the public
+  `microclaw::protocol::{diff, error, injection_scan, llm_types, redact,
+  text}` modules.
+
+#### Migrating from `microclaw-sdk` 0.31
+
+| 0.31 | 1.0 |
+|---|---|
+| `microclaw-sdk = { version = "0.31", features = ["full"] }` | `microclaw = "1"` (the default `standard` feature contains the Agent Engine) |
+| `microclaw-sdk` with `standard` and your own `RunExecutor` | `microclaw = { version = "1", default-features = false, features = ["runtime"] }` |
+| `microclaw-sdk` with `remote-worker` | `features = ["runtime", "remote-worker"]`, or `full` |
+| `microclaw-core` | `microclaw = { version = "1", default-features = false, features = ["minimal"] }` |
+| `microclaw-engine` | no replacement: the engine is internal |
+| `use microclaw_sdk::X` | `use microclaw::X` |
+| `use microclaw_core::run_protocol::X` / `runtime_event::X` | `use microclaw::X` (or `microclaw::protocol::…`) |
+| `microclaw_core::{error, llm_types, text, diff, redact, injection_scan}` | removed from the public API |
+| feature `standard` (`Runtime` + `RunExecutor`) | feature `runtime` |
+| feature `full` (the configured Agent Engine) | feature `standard` (default); `full` adds `remote-worker`, `document-tools`, `otel`, `acp` |
+| `MicroClaw::configure(FullRuntimeConfig::new(p, m, key).base_url(u))` | `MicroClaw::builder().provider(p).model(m).api_key(key).base_url(u)` plus `.data_dir(path)` or `.temporary_storage()` (storage is required) |
+| `FullRuntimeConfig` | removed |
+| `MicroClaw::builder(path)` | `MicroClaw::builder_from_config_file(path)` |
+| `MicroClawBuilder::from_config_file` / `from_environment` / `from_runtime_config` | `MicroClaw::builder_from_config_file` / `builder_from_environment` / `builder` |
+| `.compact_instructions(Option<String>)`, `.context_window(Option<usize>)`, `.project_agents_dir(Option<PathBuf>)`, `.summary_model(Option<String>)`, `.subagent_model(Option<String>)` | the same setters take the value directly |
+| `PluginSources { agents_dirs, skills_dirs, mcp_configs }` literal | `PluginSources::new().agents_dir(…).skills_dir(…).mcp_config(…)`; added to a configuration file's sources instead of replacing them |
+| `.workspace(path)` changed context settings only where the configuration still had defaults | always applies its nine documented settings; call individual setters afterwards to override |
+| `ShellSandbox::Off` | `ShellSandbox::off()` |
+| `ShellSandbox::WorkspaceWrite { network, writable_roots }` | `ShellSandbox::workspace_write().network(bool).writable_root(path)` |
+| sandbox silently off when the OS has none | `build()` returns `Error::SandboxUnavailable`; opt in with `.allow_unsandboxed_fallback(true)` |
+| `local_sandbox() -> Option<&'static str>` | `available_sandbox() -> SandboxBackend`; `MicroClaw::sandbox_backend()` |
+| caller channel `code` got in-run approvals and read-only sub-agents | `.approvals(ApprovalMode::HighRisk)` and `.subagents(SubagentAccess::ReadOnly)` on any channel |
+| high-risk tools ran without asking on other channels | a runtime configured in code asks before high-risk tools; `.approvals(ApprovalMode::Never)` restores the old behaviour |
+| `SdkError` | `Error`; `microclaw::Result<T>` |
+| `SdkErrorCode`, `SdkError::code()` | `ErrorKind`, `Error::kind()` |
+| `SdkError::retryable()` | `Error::is_retryable()` |
+| `SdkError::Configuration(String)` | `Error::Configuration { message, .. }` |
+| `SdkError::Initialization(String)` | `Error::Configuration`, `Error::Storage` or `Error::SandboxUnavailable` |
+| `SdkError::Runtime(String)` | `Error::InvalidRequest`, `Error::Unavailable`, `Error::Storage`, `Error::Provider` or `Error::Internal` |
+| `SdkError::EmptyAgentName` | `Error::InvalidRequest { .. }` |
+| `SdkError::SkillUnavailable(String)` | `Error::SkillUnavailable { name, .. }` |
+| `SdkError::SkillManagement(String)` | `Error::InvalidRequest { .. }` |
+| failed runs always had `RuntimeErrorCode::Internal` | `Provider` (with `retryable`), `Storage`, `Configuration`, `Tool` or `Internal` |
+| a cancelled run ended `Completed` with the text `Current run aborted.` | `RunStatus::Cancelled` with `RuntimeErrorCode::Cancelled` |
+| `compact_session(session, keep_recent) -> (usize, usize)`, `compact_session_with(session, keep_recent, focus)` | `compact_session(session, keep_recent, focus) -> SessionCompaction` |
+| `SessionCompaction::method: String` | `CompactionMethod` enum |
+| struct literals for `SkillSummary`, `Checkpoint`, `SessionUsage`, `ContextUsage`, `DelegatedTask`, … | `#[non_exhaustive]`: build `SkillSummary::new(name, description)`, read the others |
+| `AgentProfile { name, ..Default::default() }` | `AgentProfile::new(name)`, then set public fields |
+| `RunRequest { .. }` literal | `RunRequest::new(prompt).session(id).with_metadata(key, value)` |
+| `RuntimeError { code, message, retryable }` literal | `RuntimeError::new(code, message).with_retryable(bool)` |
+| `RuntimeCapabilities { streaming: true, .. }` literal | `let mut c = RuntimeCapabilities::default(); c.streaming = true;` |
+| `WorkerDescriptor { .. }` / `WorkerHealth { .. }` literals | `WorkerDescriptor::new(id, name)` / `WorkerHealth::new(id, status, observed_at)` |
+| `ExecutionResult { .. }` literal | `ExecutionResult::new(session, text)`, then set `metadata` |
+| exhaustive `match` on `RuntimeEvent`, `RunStatus`, `RuntimeErrorCode`, `ToolPolicy`, `RuntimeControl`, `WorkerCommand`, `WorkerFrame`, … | add a wildcard arm |
+| `ToolGateOutcome { decision, updated_input }` literal | `ToolGateOutcome::allow()` / `approve()` / `ask(reason)` / `deny(reason)` / `with(decision)`, `.with_updated_input(json)` |
+| default caller channel `embedded-app` | unchanged |
+
+### Removed
+
+- **DingTalk, QQ, WhatsApp, Signal, Nostr, Email and iMessage channels.** Six
+  were copies of one template (inbound webhook, outbound URL or shell
+  command) that never talked to the platform; move them to the generic
+  webhook channel. iMessage (outbound-only `osascript`) has no replacement. A
+  config that still has one of these sections (or `channels.matrix`, removed
+  in 0.28.0) fails at load with a message naming the `webhook` channel.
+  Migration: `site/docs/channel-setup-webhook.md`.
+- **MicroClaw Code (`mccode`).** The terminal coding agent
+  (`apps/microclaw-code`, `crates/microclaw-code-core`), the macOS desktop
+  app preview (`apps/microclaw-code-desktop`), the `mccode` release
+  archives, the `install-mccode` scripts, the `mccode` Homebrew formula, the
+  ACP Registry packaging and the Code pages of the website are gone.
+  Releases up to 0.31.0 keep their `mccode` downloads; they get no further
+  updates. `~/.mccode` is not touched and can be deleted by hand.
+- **`microclaw code`.** The Server subcommand that forwarded to `mccode`.
+- **`/api/code/*`.** The Server endpoints a paired `mccode` used for
+  notifications and approval cards in chat (`/api/code/notify`,
+  `/api/code/approvals`), and their `mcc:` buttons on Telegram, Discord and
+  Slack. The agent's own approval buttons are unchanged.
+
+### Kept
+
+- Device pairing (`/api/pairing/*`, the Paired devices settings panel) and
+  `POST /api/runs/:run_id/cancel` stay as general Server API features.
+- Engine and SDK features first built for coding hosts stay: workspace tool
+  policies, checkpoints, the embedder tool gate, the local OS sandbox,
+  `apply_patch`, background commands, token-based context compaction and
+  `plugin_sources`. The special treatment of a caller channel named `code`
+  is gone (see below).
+
+### Security
+
+- `url` 2.5.9 (RUSTSEC-2026-0592, stack overflow in `Url::origin()` on
+  nested `blob:` URLs) and `zip` 9.9.0 (RUSTSEC-2026-0548, stream reader
+  entry names).
+- `chrono` and `chrono-tz` are now flagged unmaintained (RUSTSEC-2026-0543,
+  RUSTSEC-2026-0555, no vulnerability); recorded in `deny.toml` until the
+  date handling moves to a maintained crate.
+
+## 0.31.0 - 2026-11-12
+
+MicroClaw Code 0.31: private project memory, Claude Code plugins and idle
+compaction (`docs/roadmap/mccode-competitive-plan-2026-11-cn.md`, N5–N7).
+
+### Added
+
+- **Private project memory.** Besides the shared `.microclaw/memory.md`
+  (in the repository), trusted projects now have a private memory in
+  `~/.mccode/projects/<repo>-<hash>/memory.md` for your preferences and this
+  machine's setup. Both are in the prompt of every turn; the agent is told
+  which kind of fact goes where (a stated preference never goes to the
+  shared file), and writing the private file does not ask for the
+  outside-the-project approval. Worktrees share the main checkout's private
+  memory. `/memory` opens both files in `$EDITOR` (`shared`, `private`,
+  `show`). `mccode import claude` adds Claude Code's auto memory of the same
+  repository, `mccode import codex` the items of Codex's memories.
+- **Plugins in the Claude Code layout.** `mccode plugin add <owner/repo |
+  git URL | path> [--plugin <name>] [--project]`, `list`, `update`,
+  `enable`, `disable` and `remove`. A plugin's commands (`/name` and
+  `/plugin:name`), agents (for `explore` and `sessions_spawn`), skills,
+  hooks and MCP servers work as in Claude Code, with `${CLAUDE_PLUGIN_ROOT}`
+  resolved; marketplace repositories are followed to the plugin's own
+  repository. Installing lists every hook and MCP command and asks first
+  (`--yes` without a terminal); updating asks again when new commands
+  appear. Unsupported parts (output styles, LSP servers, …) are listed as
+  skipped. User plugins are copied to `~/.mccode/plugins/`, project plugins
+  to `.microclaw/plugins/` and load only in trusted projects. `/plugins`
+  shows what is in use. Engine: `extra_agents_dirs`, `extra_skills_dirs`,
+  `extra_mcp_configs`; SDK: `MicroClawBuilder::plugin_sources`.
+- **Idle compaction.** The terminal UI compacts a large session (at least
+  half of the compaction budget) that has been idle for 90% of the
+  provider's prompt cache lifetime, while the cache is still warm, so the
+  next prompt does not write the whole conversation to the cache again.
+  Anthropic only (the engine reports `prompt_cache_ttl` in
+  `ContextUsage`); `tui.idle_compact: false` turns it off. `pre_compact`
+  hooks see trigger `auto`.
+- **MicroClaw Code desktop app (preview, macOS).** A GPUI app in
+  `apps/microclaw-code-desktop` with onboarding, projects, sessions and a
+  streaming transcript over the same `~/.mccode` home and Agent Engine as
+  the terminal UI. Build it from source with `scripts/bundle.sh`; it is
+  not signed or shipped as a download yet.
+
+### Fixed
+
+- `glob` no longer scans the disk for hours: its fallback for hidden,
+  ignored and absolute paths walks from the pattern's literal prefix and
+  stops after 50,000 entries (saying so), off the async workers.
+- Plan mode and read-only profiles offer `activate_skill`, which only reads
+  a skill's instructions.
+- `mccode -p "/unknown"` reports the unknown command instead of sending an
+  empty turn.
+- The system prompt explains the `<context_budget>` line, which models
+  otherwise read as text injected into tool output.
+
+## [0.30.2] - 2026-11-12
+
+### Changed
+
+- Updated public support links, contact details and project copyright to AtomSprout.
+
+## [0.30.1] - 2026-11-12
+
+### Changed
+
+- Updated public support links, contact details and project copyright to AtomSprout.
+
+## 0.30.0 - 2026-11-11
+
+MicroClaw Code closes four everyday gaps found by comparing it with Claude
+Code, Codex CLI and OpenCode
+(`docs/roadmap/mccode-competitive-plan-2026-11-cn.md`, N1–N4).
+
+### Added
+
+- **Ctrl+B moves a running shell command to the background.** The agent's
+  `bash` call returns at once with the process id and the agent carries
+  on; it reads the output later with `bash_output` and stops it with
+  `bash_kill`. `/jobs` (terminal and Zed) lists background commands and
+  sub-agent runs, `/jobs <id>` shows the latest output and `/jobs kill <id>`
+  stops one, also while a turn runs. Foreground commands in a workspace now
+  run through the process registry for this (stdout and stderr arrive
+  interleaved, as in a terminal); a cancelled run still stops its command.
+  SDK: `MicroClaw::background_running_commands`, `background_jobs`,
+  `background_job_output`, `kill_background_job`.
+- **`/rewind` also rewinds the conversation.** Going back to before a turn
+  restores its files and cuts the conversation back to where it stood when
+  the turn started, so the agent no longer remembers work that was undone.
+  The timeline (Esc Esc) takes Enter for both, `f` for files only, `c` for
+  the conversation only and `e` to just edit the prompt; `/rewind <id>
+  files|chat|both` and Zed's `/rewind N [files|chat]` do the same. After a
+  files-only rewind, `/undo` or a conversation-only rewind, the next prompt
+  tells the agent that the files and the conversation may disagree. The
+  whole conversation is archived before it is cut, and a conversation that
+  was compacted since the turn is left as it is. SDK:
+  `MicroClaw::session_mark` and `rewind_session`.
+- **Sub-agents get their own model, and project agents can run as
+  sub-agents.** `model.roles.subagent` (engine `aux_models.subagent`, SDK
+  `MicroClawBuilder::subagent_model`) now sets the model of `sessions_spawn`
+  runs and `explore`. `sessions_spawn` takes `agent: <name>` to run a task
+  as a project agent from `.microclaw/agents/<name>.md` with its own
+  instructions and `model`. A new `tools:` front-matter field (tool names
+  or `read`, `write`, `edit`, `shell`, `search`, `web`) narrows the tools
+  such an agent may use, for `explore` as well; it can never widen them.
+- **The approval reviewer can approve.** `permissions.reviewer: approve`
+  lets the reviewer model approve, in ask mode, the high-risk calls it
+  rates SAFE (shell commands, writes outside the project, web fetches, MCP
+  tools); everything else still asks you, destructive commands and `ask`
+  rules always do, and a failed review asks too. The turn's receipt lists
+  what the reviewer approved and why. `advise` is the former
+  `--review-commands` behaviour (the flag still selects it), and the
+  reviewer now runs on `model.roles.review`.
+
+### Changed
+
+- The side panel moves from Ctrl+B to Ctrl+] (Ctrl+5 in terminals without
+  the kitty keyboard protocol); rebind `app.sidebar` / `app.background` in
+  `tui.keymap` to change either.
+- The approval reviewer's prompt says that a SAFE verdict may let a call run
+  without asking a person, so it keeps SAFE for clearly harmless calls.
+
+## 0.29.1 - 2026-11-11
+
+### Fixed
+
+- **`openai-codex` no longer stops working when its OAuth token expires.**
+  The token from `~/.codex/auth.json` was read and refreshed only when the
+  provider was created at startup, so a long-running Server or `mccode`
+  session kept sending an expired token and every request failed with
+  HTTP 401 until a restart. The auth file is now read before every request,
+  the token is refreshed (and written back) five minutes before it expires,
+  and a 401 triggers one refresh and retry. Concurrent refreshes are
+  serialised, so a rotated refresh token is never used twice. The startup
+  refresh also used a blocking HTTP client inside the async runtime, which
+  could panic when the token had already expired.
+
+## 0.29.0 - 2026-11-10
+
+`/goal` works everywhere MicroClaw Code runs: the terminal, Zed and
+`mccode -p`. Zed also gains the common terminal commands.
+
+### Added
+
+- **`/goal` in Zed and in `mccode -p`**, sharing one loop with the terminal
+  UI (`microclaw-code-core::goal`). `--until <command>` makes a command the
+  judge: the goal is reached only when it succeeds, it runs after every
+  round, and its failing output goes into the next round. `--rounds N`
+  sets the limit (default 8). In Zed one prompt runs every round and the
+  stop button ends the goal; `mccode -p "/goal …"` exits 1 when the goal
+  was not reached, and `--json` adds a `goal` object to the result.
+- MicroClaw Code in Zed gains `/btw`, `/check`, `/diff`, `/rewind [N]`,
+  `/status`, `/export` and `/init`, so the common terminal commands work
+  there too. Trust stays a terminal decision (`mccode trust`).
+
+### Changed
+
+- `/goal` is stricter: `GOAL COMPLETE` counts only as the reply's last
+  line, a reply ending in `GOAL BLOCKED: <reason>` stops the goal and says
+  why, and two rounds in a row that change no files stop it as stalled
+  instead of using up the remaining rounds.
+
+## 0.28.0 - 2026-11-09
+
+The Matrix channel is removed, and security advisories are fixed. Matrix
+went because its SDK pinned a vulnerable SQLite for every product built
+from this repository, and nothing showed that anyone used it.
+
+### Removed
+
+- **The Matrix channel** (`channel-matrix`), the `full` Cargo feature and
+  the `microclaw-full` release archives, Homebrew formula, `install.sh
+  --full` and `install.ps1 -Full` variant. The full variant differed from
+  the default build only by Matrix. A `channels.matrix` block in an existing
+  config is ignored with a warning. In the Homebrew tap, `microclaw-full`
+  now renames to `microclaw`, so `brew update` moves existing installs over.
+  `--full` and `-Full` are still accepted by the install scripts and only
+  print a notice.
+
+### Security
+
+- `rusqlite` 0.41 (from 0.40), which bundles SQLite 3.54.1 through
+  `libsqlite3-sys` 0.39.1, for RUSTSEC-2026-0459 (CVE-2026-119375): SQLite
+  before 3.54.0 could return uninitialized page-cache memory for a database
+  opened with a crafted `-wal` file. Every product bundles SQLite, so all
+  were affected; the Matrix SDK's pin on `rusqlite` 0.40 blocked the
+  upgrade until the channel was removed. Six `cargo deny` exceptions that
+  only applied to Matrix's dependencies are gone too.
+
+- `rmcp` 3.9 (from 1.8) for RUSTSEC-2026-0462: the MCP Streamable HTTP
+  client read response bodies with no size limit, so a malicious or
+  compromised MCP server could exhaust memory, even during `initialize`.
+  Successful JSON bodies are now capped at 16 MiB and error bodies at
+  64 KiB. Affects the Server, MicroClaw Code and the SDK wherever HTTP MCP
+  servers are configured.
+- `openssl` 0.10.82 (from 0.10.76) for RUSTSEC-2026-0463, an out-of-bounds
+  write in `aes::unwrap_key`; it reaches the build through `native-tls`.
+
+## 0.27.1 - 2026-11-09
+
+Fixes found by testing MicroClaw Code 0.27.0 in Zed and in the terminal
+with Anthropic's `claude-opus-5`, including image prompts.
+
+### Fixed
+
+- **Anthropic usage left out prompt-cache tokens** (all products).
+  Anthropic's `input_tokens` excludes cache reads and writes, so with
+  prompt caching a request counted only a few input tokens. Token counts
+  and costs were too low, `/context` and the context meter showed 0%, and
+  mid-turn context-pressure compaction measured the wrong number. Cache
+  reads and writes now count as input, streamed and not, as they already
+  did for OpenAI-compatible providers. A final `message_delta` that carries
+  only `output_tokens` no longer drops the input count.
+- MicroClaw Code's model pickers (Zed's model selector and the TUI
+  `/model` list) offered preset family names such as `claude-sonnet`,
+  `claude-opus` and `claude-1m`. These are not model names, and choosing
+  one failed with `not_found_error`. The pickers now offer only presets
+  that are real model names (`ModelPreset::model_name`).
+- In Zed, a shell command that needed approval kept the title
+  "Allow bash?" after the answer. The permission request now keeps the
+  call's own title, the command; only an approval with no visible call is
+  titled "Allow <tool>?".
+- A failed run in `mccode acp`, such as an unknown model or a provider
+  error, was reported as a thought or an info notice, so the turn looked
+  empty. It is now part of the reply ("Error: …").
+- Tool titles in `mccode acp` are Markdown code spans, so a path like
+  `calc/__init__.py` no longer renders as bold "init".
 
 ## 0.27.0 - 2026-11-07
 
@@ -253,7 +1109,6 @@ Fixes found by running MicroClaw Code against real models (DeepSeek
   is no OS sandbox: commands ask first in `ask` mode, and `auto` mode without
   a sandbox shows a warning.
 
-
 - **Model-managed context**:
   - with `context_budget_hint` (on in coding workspaces), the model sees how
     full its context is on every request; the note rides on the newest
@@ -277,7 +1132,6 @@ Fixes found by running MicroClaw Code against real models (DeepSeek
     typescript-language-server, pyright, gopls) after edits, handed back like
     a failed check (`lsp: false` disables them);
   - **project hooks** `after_edit` / `after_turn`.
-
 
 - **Token-aware context management** (all products). Each request is
   measured against the model's context window (known models are recognized by

@@ -22,7 +22,7 @@
 
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "microclaw";
-  version = "0.27.0";
+  version = "1.2.1";
 
   __structuredAttrs = true;
 
@@ -37,11 +37,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # this one hash.
   cargoHash = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=";
 
-  # Only the Server binary is packaged; MicroClaw Code (mccode) ships as its
-  # own release archive and Homebrew formula.
+  # Only the Server binary is packaged.
   cargoBuildFlags = [
     "--package"
-    "microclaw"
+    "microclaw-server"
   ];
 
   npmDeps = fetchNpmDeps {

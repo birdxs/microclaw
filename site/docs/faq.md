@@ -11,7 +11,7 @@ Yes. Review the security model and run it on a locked-down host for production d
 ## Does it support images, voice, or files?
 
 Telegram supports text + images + document uploads. Voice messages are transcribed when `openai_api_key` is configured.  
-For tool-driven outbound attachments, `send_message` supports Telegram / Discord / Slack / Weixin via `attachment_path` (+ optional `caption`).
+For tool-driven outbound attachments, `send_message` supports Telegram / Discord / Slack / Feishu via `attachment_path` (+ optional `caption`).
 
 ## Can I restrict who can run commands?
 
@@ -31,7 +31,7 @@ The scheduler polls every 60 seconds for due tasks, runs the same agent loop as 
 
 ## Can I add custom tools?
 
-Yes. Implement the `Tool` trait (`microclaw_tools::runtime::Tool`) under `crates/microclaw-engine/src/tools/`, register it in `ToolRegistry::new()`, and it becomes available to the LLM automatically.
+Yes. Implement the `Tool` trait (`microclaw::engine::tool_runtime::runtime::Tool`) under `crates/microclaw/src/engine/tools/`, register it in `ToolRegistry::new()`, and it becomes available to the LLM automatically.
 
 ## What model is used by default?
 

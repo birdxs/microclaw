@@ -2,6 +2,10 @@ use super::*;
 
 pub(crate) const DEFAULT_WEB_PASSWORD: &str = "helloworld";
 
+/// Environment variable that sets the operator password at startup while no
+/// custom password is stored (container deployments).
+pub(crate) const WEB_PASSWORD_ENV: &str = "MICROCLAW_WEB_PASSWORD";
+
 pub struct WebAdapter;
 
 #[async_trait::async_trait]
@@ -522,7 +526,6 @@ impl AuthHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(unused_imports)]
     use crate::web::test_prelude::*;
 
     #[tokio::test]
@@ -532,7 +535,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send_stream")
+            .uri("/api/v1/chat/stream")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"hi"}"#,
@@ -548,7 +551,7 @@ mod tests {
 
         let req2 = Request::builder()
             .method("GET")
-            .uri(format!("/api/stream?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}/events"))
             .body(Body::empty())
             .unwrap();
         let resp2 = app.oneshot(req2).await.unwrap();
@@ -574,7 +577,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send_stream")
+            .uri("/api/v1/chat/stream")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"hi"}"#,
@@ -590,7 +593,7 @@ mod tests {
 
         let req2 = Request::builder()
             .method("GET")
-            .uri(format!("/api/stream?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}/events"))
             .body(Body::empty())
             .unwrap();
         let resp2 = app.oneshot(req2).await.unwrap();
@@ -614,7 +617,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/chat")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"hi"}"#,
@@ -635,13 +638,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_browser_timezone_becomes_the_chat_timezone_once() {
+        let web_state = test_web_state(Box::new(DummyLlm), WebLimits::default());
+        let db = web_state.app_state.db.clone();
+        let server_tz = web_state.app_state.config.timezone.clone();
+        let app = build_router(web_state);
+        let send = |tz: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"session_key":"main","sender_name":"u","message":"hi","timezone":"{tz}"}}"#
+                )))
+                .unwrap()
+        };
+        let tz = if server_tz == "Asia/Tokyo" {
+            "Asia/Shanghai"
+        } else {
+            "Asia/Tokyo"
+        };
+        let resp = app.clone().oneshot(send(tz)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let chat_id = call_blocking(db.clone(), |d| {
+            d.resolve_or_create_chat_id("web", "main", Some("main"), "web")
+        })
+        .await
+        .unwrap();
+        let stored = microclaw::engine::chat_timezone::chat_timezone(&db, chat_id);
+        assert_eq!(stored.as_deref(), Some(tz));
+        // A later browser in another zone does not override it.
+        let resp = app.oneshot(send("Europe/Paris")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let stored = microclaw::engine::chat_timezone::chat_timezone(&db, chat_id);
+        assert_eq!(stored.as_deref(), Some(tz));
+    }
+
+    #[tokio::test]
     async fn test_chat_stream_alias_works() {
         let web_state = test_web_state(Box::new(DummyLlm), WebLimits::default());
         let app = build_router(web_state);
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/chat_stream")
+            .uri("/api/v1/chat/stream")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"hi"}"#,
@@ -657,7 +697,7 @@ mod tests {
 
         let req2 = Request::builder()
             .method("GET")
-            .uri(format!("/api/stream?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}/events"))
             .body(Body::empty())
             .unwrap();
         let resp2 = app.oneshot(req2).await.unwrap();
@@ -680,7 +720,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/hooks/agent")
+            .uri("/api/v1/hooks/agent")
             .header("authorization", "Bearer hooks-secret")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"message":"hi","name":"Email"}"#))
@@ -695,7 +735,7 @@ mod tests {
 
         let req2 = Request::builder()
             .method("GET")
-            .uri(format!("/api/stream?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}/events"))
             .body(Body::empty())
             .unwrap();
         let resp2 = app.oneshot(req2).await.unwrap();
@@ -718,7 +758,7 @@ mod tests {
 
         let no_token_req = Request::builder()
             .method("POST")
-            .uri("/hooks/agent")
+            .uri("/api/v1/hooks/agent")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"message":"hi"}"#))
             .unwrap();
@@ -727,7 +767,7 @@ mod tests {
 
         let bad_token_req = Request::builder()
             .method("POST")
-            .uri("/hooks/agent")
+            .uri("/api/v1/hooks/agent")
             .header("x-openclaw-token", "wrong")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"message":"hi"}"#))
@@ -751,7 +791,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/hooks/agent")
+            .uri("/api/v1/hooks/agent")
             .header("authorization", "Bearer hooks-secret")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -777,7 +817,7 @@ mod tests {
 
         let blocked = Request::builder()
             .method("POST")
-            .uri("/hooks/agent")
+            .uri("/api/v1/hooks/agent")
             .header("authorization", "Bearer hooks-secret")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"message":"hi","sessionKey":"ops:1"}"#))
@@ -787,7 +827,7 @@ mod tests {
 
         let allowed = Request::builder()
             .method("POST")
-            .uri("/hooks/agent")
+            .uri("/api/v1/hooks/agent")
             .header("authorization", "Bearer hooks-secret")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"message":"hi","sessionKey":"hook:ok:1"}"#))
@@ -808,7 +848,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/hooks/wake")
+            .uri("/api/v1/hooks/wake")
             .header("authorization", "Bearer hooks-secret")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -896,7 +936,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"/models"}"#,
@@ -931,7 +971,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/health")
+            .uri("/api/v1/health")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -971,7 +1011,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/health")
+            .uri("/api/v1/health")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -1009,7 +1049,7 @@ mod tests {
 
         let req1 = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"one"}"#,
@@ -1017,7 +1057,7 @@ mod tests {
             .unwrap();
         let req2 = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"two"}"#,
@@ -1048,7 +1088,7 @@ mod tests {
 
         let req1 = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main-a","sender_name":"u","message":"one"}"#,
@@ -1056,7 +1096,7 @@ mod tests {
             .unwrap();
         let req2 = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main-b","sender_name":"u","message":"two"}"#,
@@ -1085,7 +1125,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send_stream")
+            .uri("/api/v1/chat/stream")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"do tool"}"#,
@@ -1101,7 +1141,7 @@ mod tests {
 
         let req_stream = Request::builder()
             .method("GET")
-            .uri(format!("/api/stream?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}/events"))
             .body(Body::empty())
             .unwrap();
         let resp_stream = app.clone().oneshot(req_stream).await.unwrap();
@@ -1116,7 +1156,7 @@ mod tests {
 
         let req_status = Request::builder()
             .method("GET")
-            .uri(format!("/api/run_status?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}"))
             .body(Body::empty())
             .unwrap();
         let status_resp = app.clone().oneshot(req_status).await.unwrap();
@@ -1134,7 +1174,7 @@ mod tests {
         let req_replay = Request::builder()
             .method("GET")
             .uri(format!(
-                "/api/stream?run_id={run_id}&last_event_id={last_event_id}"
+                "/api/v1/runs/{run_id}/events?last_event_id={last_event_id}"
             ))
             .body(Body::empty())
             .unwrap();
@@ -1157,7 +1197,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send_stream")
+            .uri("/api/v1/chat/stream")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"reconnect"}"#,
@@ -1173,7 +1213,7 @@ mod tests {
 
         let req_stream = Request::builder()
             .method("GET")
-            .uri(format!("/api/stream?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}/events"))
             .body(Body::empty())
             .unwrap();
         let resp_stream = app.clone().oneshot(req_stream).await.unwrap();
@@ -1197,7 +1237,7 @@ mod tests {
         let req_replay = Request::builder()
             .method("GET")
             .uri(format!(
-                "/api/stream?run_id={run_id}&last_event_id={reconnect_from}"
+                "/api/v1/runs/{run_id}/events?last_event_id={reconnect_from}"
             ))
             .body(Body::empty())
             .unwrap();
@@ -1233,7 +1273,7 @@ mod tests {
         let app = build_router(web_state);
         let req = Request::builder()
             .method("GET")
-            .uri("/api/usage?session_key=main")
+            .uri("/api/v1/usage?session_key=main")
             .body(Body::empty())
             .unwrap();
 
@@ -1285,7 +1325,7 @@ mod tests {
         let app = build_router(web_state);
         let feedback = Request::builder()
             .method("POST")
-            .uri("/api/learning/feedback")
+            .uri("/api/v1/learning/feedback")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -1302,7 +1342,7 @@ mod tests {
 
         let second_feedback = Request::builder()
             .method("POST")
-            .uri("/api/learning/feedback")
+            .uri("/api/v1/learning/feedback")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -1323,7 +1363,7 @@ mod tests {
 
         let request = Request::builder()
             .method("GET")
-            .uri("/api/learning_observability?session_key=main")
+            .uri("/api/v1/learning/observability?session_key=main")
             .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
@@ -1371,7 +1411,7 @@ mod tests {
 
         let experience_request = Request::builder()
             .method("GET")
-            .uri("/api/learning/experiences?session_key=main&query=verify")
+            .uri("/api/v1/learning/experiences?session_key=main&query=verify")
             .body(Body::empty())
             .unwrap();
         let experience_response = app.clone().oneshot(experience_request).await.unwrap();
@@ -1387,7 +1427,7 @@ mod tests {
 
         let detail_request = Request::builder()
             .method("GET")
-            .uri("/api/learning/experiences/run-web?session_key=main")
+            .uri("/api/v1/learning/experiences/run-web?session_key=main")
             .body(Body::empty())
             .unwrap();
         let detail_response = app.clone().oneshot(detail_request).await.unwrap();
@@ -1411,7 +1451,7 @@ mod tests {
 
         let policy_request = Request::builder()
             .method("GET")
-            .uri("/api/learning/policy")
+            .uri("/api/v1/learning/policy")
             .body(Body::empty())
             .unwrap();
         assert_eq!(
@@ -1421,7 +1461,7 @@ mod tests {
 
         let update_policy = Request::builder()
             .method("PUT")
-            .uri("/api/learning/policy")
+            .uri("/api/v1/learning/policy")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -1439,7 +1479,7 @@ mod tests {
         assert_eq!(update_response.status(), StatusCode::OK);
         let updated_policy_request = Request::builder()
             .method("GET")
-            .uri("/api/learning/policy")
+            .uri("/api/v1/learning/policy")
             .body(Body::empty())
             .unwrap();
         let updated_policy_response = app.clone().oneshot(updated_policy_request).await.unwrap();
@@ -1456,7 +1496,7 @@ mod tests {
 
         let invalid_policy = Request::builder()
             .method("PUT")
-            .uri("/api/learning/policy")
+            .uri("/api/v1/learning/policy")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -1513,7 +1553,7 @@ mod tests {
         let app = build_router(web_state);
         let req = Request::builder()
             .method("GET")
-            .uri("/api/memory_observability?session_key=main&scope=chat&hours=24&limit=50")
+            .uri("/api/v1/memory/observability?session_key=main&scope=chat&hours=24&limit=50")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -1562,9 +1602,9 @@ mod tests {
 
         let app = build_router(web_state);
         for uri in [
-            "/api/history?session_key=ghost",
-            "/api/usage?session_key=ghost",
-            "/api/memory_observability?scope=chat&session_key=ghost",
+            "/api/v1/sessions/history?session_key=ghost",
+            "/api/v1/usage?session_key=ghost",
+            "/api/v1/memory/observability?scope=chat&session_key=ghost",
         ] {
             let req = Request::builder()
                 .method("GET")
@@ -1632,7 +1672,7 @@ mod tests {
         let app = build_router(web_state);
         let req = Request::builder()
             .method("GET")
-            .uri("/api/history?session_key=legacy-session")
+            .uri("/api/v1/sessions/history?session_key=legacy-session")
             .header("authorization", format!("Bearer {read_key}"))
             .body(Body::empty())
             .unwrap();
@@ -1647,7 +1687,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"scoped-main","sender_name":"u","message":"hello"}"#,
@@ -1683,7 +1723,7 @@ mod tests {
 
         let seed_req = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"main","sender_name":"u","message":"seed"}"#,
@@ -1694,7 +1734,7 @@ mod tests {
 
         let fork_req = Request::builder()
             .method("POST")
-            .uri("/api/sessions/fork")
+            .uri("/api/v1/sessions/fork")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"source_session_key":"main","target_session_key":"main-fork","fork_point":1}"#,
@@ -1714,7 +1754,7 @@ mod tests {
 
         let hist_req = Request::builder()
             .method("GET")
-            .uri("/api/history?session_key=main-fork")
+            .uri("/api/v1/sessions/history?session_key=main-fork")
             .body(Body::empty())
             .unwrap();
         let hist_resp = app.clone().oneshot(hist_req).await.unwrap();
@@ -1746,7 +1786,7 @@ mod tests {
 
         let send_req = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"metrics-main","sender_name":"u","message":"hello"}"#,
@@ -1757,7 +1797,7 @@ mod tests {
 
         let metrics_req = Request::builder()
             .method("GET")
-            .uri("/api/metrics")
+            .uri("/api/v1/metrics")
             .body(Body::empty())
             .unwrap();
         let metrics_resp = app.clone().oneshot(metrics_req).await.unwrap();
@@ -1792,7 +1832,7 @@ mod tests {
 
         let summary_req = Request::builder()
             .method("GET")
-            .uri("/api/metrics/summary")
+            .uri("/api/v1/metrics/summary")
             .body(Body::empty())
             .unwrap();
         let summary_resp = app.clone().oneshot(summary_req).await.unwrap();
@@ -1814,7 +1854,7 @@ mod tests {
 
         let history_req = Request::builder()
             .method("GET")
-            .uri("/api/metrics/history?minutes=60")
+            .uri("/api/v1/metrics/history?minutes=60")
             .body(Body::empty())
             .unwrap();
         let history_resp = app.clone().oneshot(history_req).await.unwrap();
@@ -1832,7 +1872,7 @@ mod tests {
 
         let summary_req = Request::builder()
             .method("GET")
-            .uri("/api/metrics/summary")
+            .uri("/api/v1/metrics/summary")
             .body(Body::empty())
             .unwrap();
         let summary_resp = app.oneshot(summary_req).await.unwrap();
@@ -1888,7 +1928,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/config/self_check")
+            .uri("/api/v1/config/self_check")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -1923,7 +1963,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/config/self_check")
+            .uri("/api/v1/config/self_check")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -1960,7 +2000,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/config/self_check")
+            .uri("/api/v1/config/self_check")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -2002,7 +2042,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/config/self_check")
+            .uri("/api/v1/config/self_check")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -2054,7 +2094,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/config/self_check")
+            .uri("/api/v1/config/self_check")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -2087,7 +2127,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/config/self_check")
+            .uri("/api/v1/config/self_check")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -2137,7 +2177,7 @@ mod tests {
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/config/self_check")
+            .uri("/api/v1/config/self_check")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -2170,7 +2210,7 @@ mod tests {
 
         let seed_req = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"tree-main","sender_name":"u","message":"seed"}"#,
@@ -2181,7 +2221,7 @@ mod tests {
 
         let fork_req = Request::builder()
             .method("POST")
-            .uri("/api/sessions/fork")
+            .uri("/api/v1/sessions/fork")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"source_session_key":"tree-main","target_session_key":"tree-branch","fork_point":1}"#,
@@ -2192,7 +2232,7 @@ mod tests {
 
         let tree_req = Request::builder()
             .method("GET")
-            .uri("/api/sessions/tree?limit=100")
+            .uri("/api/v1/sessions/tree?limit=100")
             .body(Body::empty())
             .unwrap();
         let tree_resp = app.oneshot(tree_req).await.unwrap();
@@ -2220,7 +2260,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"slash-main","sender_name":"u","message":"/model"}"#,
@@ -2262,14 +2302,14 @@ mod tests {
                 "0 0 8 * * *",
                 "2099-01-01T08:00:00Z",
             )?;
-            Ok::<(), microclaw_core::error::MicroClawError>(())
+            Ok::<(), microclaw::protocol::error::MicroClawError>(())
         })
         .await
         .unwrap();
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"chat:4242","sender_name":"u","message":"/clear"}"#,
@@ -2290,7 +2330,7 @@ mod tests {
         let (session, messages, tasks_len) = call_blocking(db, move |d| {
             Ok::<
                 (Option<(String, String)>, Vec<StoredMessage>, usize),
-                microclaw_core::error::MicroClawError,
+                microclaw::protocol::error::MicroClawError,
             >((
                 d.load_session(4242)?,
                 d.get_recent_messages(4242, 10)?,
@@ -2329,7 +2369,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/tasks")
+                    .uri("/api/v1/tasks")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2352,7 +2392,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri(format!("/api/tasks/{task_id}/pause"))
+                    .uri(format!("/api/v1/tasks/{task_id}/pause"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2366,7 +2406,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri(format!("/api/tasks/{task_id}/pause"))
+                    .uri(format!("/api/v1/tasks/{task_id}/pause"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2381,7 +2421,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .method("POST")
-                        .uri(format!("/api/tasks/{task_id}/{action}"))
+                        .uri(format!("/api/v1/tasks/{task_id}/{action}"))
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -2401,7 +2441,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri(format!("/api/tasks/{task_id}/resume"))
+                    .uri(format!("/api/v1/tasks/{task_id}/resume"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2413,7 +2453,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri(format!("/api/tasks/{task_id}/explode"))
+                    .uri(format!("/api/v1/tasks/{task_id}/explode"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2426,7 +2466,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/tasks/{task_id}/runs"))
+                    .uri(format!("/api/v1/tasks/{task_id}/runs"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2448,7 +2488,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/governance")
+                    .uri("/api/v1/governance")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2493,7 +2533,7 @@ commands:
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/send")
+            .uri("/api/v1/chat")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"session_key":"slash-main","sender_name":"u","message":"/webplug"}"#,
@@ -2525,7 +2565,7 @@ commands:
 
         let login_req = Request::builder()
             .method("POST")
-            .uri("/api/auth/login")
+            .uri("/api/v1/auth/login")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"password":"passw0rd!"}"#))
             .unwrap();
@@ -2551,7 +2591,7 @@ commands:
 
         let reset_without_csrf = Request::builder()
             .method("POST")
-            .uri("/api/reset")
+            .uri("/api/v1/sessions/reset")
             .header("content-type", "application/json")
             .header("cookie", &cookie_header)
             .body(Body::from(r#"{"session_key":"main"}"#))
@@ -2561,7 +2601,7 @@ commands:
 
         let reset_with_csrf = Request::builder()
             .method("POST")
-            .uri("/api/reset")
+            .uri("/api/v1/sessions/reset")
             .header("content-type", "application/json")
             .header("cookie", &cookie_header)
             .header("x-csrf-token", csrf)
@@ -2602,7 +2642,7 @@ commands:
 
         let send_req = Request::builder()
             .method("POST")
-            .uri("/api/send_stream")
+            .uri("/api/v1/chat/stream")
             .header("authorization", "Bearer mk_owner_a")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -2624,7 +2664,7 @@ commands:
 
         let foreign_stream_req = Request::builder()
             .method("GET")
-            .uri(format!("/api/stream?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}/events"))
             .header("authorization", "Bearer mk_owner_b")
             .body(Body::empty())
             .unwrap();
@@ -2633,7 +2673,7 @@ commands:
 
         let foreign_status_req = Request::builder()
             .method("GET")
-            .uri(format!("/api/run_status?run_id={run_id}"))
+            .uri(format!("/api/v1/runs/{run_id}"))
             .header("authorization", "Bearer mk_owner_b")
             .body(Body::empty())
             .unwrap();
@@ -2674,7 +2714,7 @@ commands:
 
         let rotate_req = Request::builder()
             .method("POST")
-            .uri(format!("/api/auth/api_keys/{target_id}/rotate"))
+            .uri(format!("/api/v1/auth/api_keys/{target_id}/rotate"))
             .header("authorization", "Bearer mk_approvals_only")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"scopes":["operator.admin"]}"#))
@@ -2684,7 +2724,7 @@ commands:
 
         let revoke_req = Request::builder()
             .method("DELETE")
-            .uri(format!("/api/auth/api_keys/{target_id}"))
+            .uri(format!("/api/v1/auth/api_keys/{target_id}"))
             .header("authorization", "Bearer mk_approvals_only")
             .body(Body::empty())
             .unwrap();
@@ -2703,7 +2743,7 @@ commands:
 
         let missing = Request::builder()
             .method("POST")
-            .uri("/api/auth/password")
+            .uri("/api/v1/auth/password")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"password":"passw0rd!"}"#))
             .unwrap();
@@ -2712,7 +2752,7 @@ commands:
 
         let with_token = Request::builder()
             .method("POST")
-            .uri("/api/auth/password")
+            .uri("/api/v1/auth/password")
             .header("content-type", "application/json")
             .header("x-bootstrap-token", "bootstrap-123")
             .body(Body::from(r#"{"password":"passw0rd!"}"#))
@@ -2729,7 +2769,7 @@ commands:
 
         let second_try = Request::builder()
             .method("POST")
-            .uri("/api/auth/password")
+            .uri("/api/v1/auth/password")
             .header("content-type", "application/json")
             .header("x-bootstrap-token", "bootstrap-123")
             .body(Body::from(r#"{"password":"passw0rd!2"}"#))
@@ -2764,7 +2804,7 @@ commands:
 
         let req = Request::builder()
             .method("GET")
-            .uri("/api/a2a/agent-card")
+            .uri("/api/v1/a2a/agent-card")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -2779,7 +2819,7 @@ commands:
         );
         assert_eq!(
             v.pointer("/endpoints/message").and_then(|x| x.as_str()),
-            Some("https://microclaw.example.com/api/a2a/message")
+            Some("https://microclaw.example.com/api/v1/a2a/message")
         );
     }
 
@@ -2795,7 +2835,7 @@ commands:
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/a2a/message")
+            .uri("/api/v1/a2a/message")
             .header("content-type", "application/json")
             .header("authorization", "Bearer wrong")
             .body(Body::from(r#"{"message":"hi","sourceAgent":"worker"}"#))
@@ -2818,7 +2858,7 @@ commands:
 
         let req = Request::builder()
             .method("POST")
-            .uri("/api/a2a/message")
+            .uri("/api/v1/a2a/message")
             .header("content-type", "application/json")
             .header("authorization", "Bearer shared-secret")
             .body(Body::from(

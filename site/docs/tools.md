@@ -25,7 +25,7 @@ Skill workflows are provided by local `SKILL.md` files — MicroClaw ships **45 
 | 9 | `write_memory` | Memory | Write persistent AGENTS.md memory |
 | 10 | `web_search` | Web | Search via DuckDuckGo (top 8 results) |
 | 11 | `web_fetch` | Web | Fetch a URL and return plain text (max 20KB) |
-| 12 | `send_message` | chat | Send text mid-conversation; supports file attachments for Telegram/Discord/Slack/Weixin |
+| 12 | `send_message` | chat | Send text mid-conversation; supports file attachments for Telegram/Discord/Slack/Feishu |
 | -- | `session_search` | Search | Cross-conversation full-text recall (SQLite FTS5) |
 | -- | `generate_image` | Media | Text-to-image via OpenAI-compatible `/images` |
 | -- | `describe_image` | Media | Vision description via a vision-capable model |
@@ -150,6 +150,8 @@ Headless browser automation via [agent-browser](https://github.com/vercel-labs/a
 - **Across conversations** (`--profile`): cookies, localStorage, IndexedDB, and login sessions are saved to disk per chat at `<data_dir>/groups/<chat_id>/browser-profile/`
 
 Output truncated at 30,000 characters. Always run `snapshot -i` after navigation or interaction to see the updated page state.
+
+**Safety**: `browser` is a Medium-risk, side-effecting tool (it runs page scripts, writes files and keeps logins), so plan mode and read-only sub-agents do not get it. Files it uploads or writes go through the path guard. `open` / `tab new` targets must be `http(s)` and are screened like `web_fetch` URLs: loopback, private-network and link-local addresses are refused unless `browser_allow_private_network: true` (for testing a local dev server); cloud metadata endpoints are always refused. Redirects and links followed inside a page are not screened.
 
 ---
 
@@ -316,7 +318,7 @@ Send a chat message mid-conversation.
 **Validation**: You must provide `text` and/or `attachment_path`.
 
 **Notes**:
-- `attachment_path` supports Telegram / Discord / Slack / Weixin targets
+- `attachment_path` supports Telegram / Discord / Slack / Feishu targets
 - Telegram sends as document attachment
 - Discord sends as file attachment in channel message
 - Web chat targets still append text to local Web conversation
@@ -360,13 +362,13 @@ Manage a scheduled task by ID.
 
 ## Adding a New Tool
 
-1. Create `crates/microclaw-engine/src/tools/my_tool.rs` implementing the `Tool` trait:
+1. Create `crates/microclaw/src/engine/tools/my_tool.rs` implementing the `Tool` trait:
    - `name()` — tool name string
    - `definition()` — `ToolDefinition` with JSON Schema
    - `execute(input)` — async execution returning `ToolResult`
-2. Add `pub mod my_tool;` to `crates/microclaw-engine/src/tools/mod.rs`
+2. Add `pub mod my_tool;` to `crates/microclaw/src/engine/tools/mod.rs`
 3. Register in `ToolRegistry::new()` with `Box::new(my_tool::MyTool::new(...))`
 
-Trait/runtime note: `Tool` and `ToolResult` live in `microclaw_tools::runtime`; the Engine registry reuses those shared primitives.
+Trait/runtime note: `Tool` and `ToolResult` live in `microclaw::engine::tool_runtime::runtime`; the Engine registry reuses those shared primitives.
 
 If your tool needs shared state (Bot, Database), add a constructor that accepts the dependency.

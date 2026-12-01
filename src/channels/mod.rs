@@ -1,38 +1,42 @@
-pub mod dingtalk;
-pub mod discord;
-pub mod email;
+//! Channels.
+//!
+//! - `capabilities` — the declaration table (name, capability set).
+//! - `registry` — one `ChannelDescriptor` per channel and the static table
+//!   `runtime.rs` iterates.
+//! - `inbound` — the one inbound pipeline every channel feeds.
+//! - one module per channel: it translates platform events into
+//!   `InboundMessage` and implements the outbound `ChannelAdapter` actions.
+//!
+//! Each native channel sits behind a cargo feature (`channel-<name>`, all on
+//! by default) so a build can leave it and its dependencies out.
+
+pub mod capabilities;
 pub mod event_tap;
-pub mod feishu;
-pub mod imessage;
-pub mod irc;
-#[cfg(feature = "channel-matrix")]
-pub mod matrix;
-pub mod nostr;
-pub mod qq;
-pub mod signal;
-pub mod slack;
+pub mod inbound;
+pub mod registry;
 pub mod startup_guard;
+pub mod web_channel;
+
+#[cfg(test)]
+mod contract_tests;
+
+#[cfg(feature = "channel-discord")]
+pub mod discord;
+#[cfg(feature = "channel-feishu")]
+pub mod feishu;
+#[cfg(feature = "channel-slack")]
+pub mod slack;
+#[cfg(feature = "channel-telegram")]
 pub mod telegram;
-pub mod weixin;
-pub mod whatsapp;
-
-// Re-export adapter types
-pub use dingtalk::DingTalkAdapter;
+#[cfg(feature = "channel-webhook")]
+pub mod webhook;
+#[cfg(feature = "channel-discord")]
 pub use discord::DiscordAdapter;
-pub use email::EmailAdapter;
+#[cfg(feature = "channel-feishu")]
 pub use feishu::FeishuAdapter;
-pub use imessage::IMessageAdapter;
-pub use irc::IrcAdapter;
-#[cfg(feature = "channel-matrix")]
-pub use matrix::MatrixAdapter;
-pub use nostr::NostrAdapter;
-pub use qq::QQAdapter;
-pub use signal::SignalAdapter;
+#[cfg(feature = "channel-slack")]
 pub use slack::SlackAdapter;
+#[cfg(feature = "channel-telegram")]
 pub use telegram::TelegramAdapter;
-pub use weixin::WeixinAdapter;
-pub use whatsapp::WhatsAppAdapter;
-
-pub fn system_prompt_extension(caller_channel: &str) -> Option<&'static str> {
-    feishu::system_prompt_extension(caller_channel)
-}
+#[cfg(feature = "channel-webhook")]
+pub use webhook::WebhookAdapter;

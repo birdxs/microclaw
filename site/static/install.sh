@@ -3,8 +3,23 @@ set -euo pipefail
 
 REPO="${MICROCLAW_REPO:-microclaw/microclaw}"
 BIN_NAME="microclaw"
-VARIANT="${MICROCLAW_VARIANT:-default}"
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+# MICROCLAW_VERSION=0.31.0 installs that release instead of the latest one
+# (used to go back after `microclaw upgrade --rollback`).
+if [ -n "${MICROCLAW_VERSION:-}" ]; then
+  PINNED_VERSION="${MICROCLAW_VERSION#v}"
+  case "$PINNED_VERSION" in
+    *[!0-9A-Za-z.+-]*|"")
+      printf 'Error: MICROCLAW_VERSION is not a version: %s\n' "$MICROCLAW_VERSION" >&2
+      exit 1
+      ;;
+  esac
+  API_URL="https://api.github.com/repos/${REPO}/releases/tags/v${PINNED_VERSION}"
+  RELEASE_LABEL="release v${PINNED_VERSION}"
+else
+  PINNED_VERSION=""
+  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+  RELEASE_LABEL="the latest GitHub release"
+fi
 SKIP_RUN="${MICROCLAW_INSTALL_SKIP_RUN:-0}"
 
 log() {
@@ -21,14 +36,16 @@ need_cmd() {
 
 print_help() {
   cat <<'EOF'
-Usage: install.sh [--full] [--skip-run]
+Usage: install.sh [--skip-run]
 
 Options:
-  --full       Install the full variant (includes Matrix channel + MCP support).
   --skip-run   Do not auto-run microclaw after install.
 
-Environment variables:
-  MICROCLAW_VARIANT   Set to "full" as an alternative to --full.
+Environment:
+  MICROCLAW_VERSION       Install this release (for example 1.0.0 or 0.31.0) instead of
+                          the latest one.
+  MICROCLAW_INSTALL_DIR   Directory to install the binary into.
+  MICROCLAW_REPO          GitHub repository to install from (default microclaw/microclaw).
 EOF
 }
 
@@ -36,7 +53,8 @@ parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --full)
-        VARIANT="full"
+        # The full variant (Matrix channel) was removed in 0.28.0.
+        log "--full is no longer needed: there is one MicroClaw build"
         ;;
       --skip-run)
         SKIP_RUN=1
@@ -121,18 +139,12 @@ download_release_json() {
 extract_asset_url() {
   # Match assets like:
   #   microclaw-0.0.5-aarch64-apple-darwin.tar.gz
-  #   microclaw-full-0.0.5-aarch64-apple-darwin.tar.gz
   local release_json="$1"
   local os="$2"
   local arch="$3"
-  local variant="$4"
   local os_regex arch_regex asset_prefix
 
-  if [ "$variant" = "full" ]; then
-    asset_prefix="${BIN_NAME}-full"
-  else
-    asset_prefix="${BIN_NAME}"
-  fi
+  asset_prefix="${BIN_NAME}"
 
   case "$os" in
     darwin) os_regex="apple-darwin|darwin" ;;
@@ -208,8 +220,7 @@ install_from_archive() {
   fi
 
   local bin_path
-  # Full variant archives contain "microclaw-full" binary; fall back to "microclaw".
-  bin_path="$(find "$tmpdir" -type f \( -name "${BIN_NAME}-full" -o -name "$BIN_NAME" \) | head -n1)"
+  bin_path="$(find "$tmpdir" -type f -name "$BIN_NAME" | head -n1)"
   if [ -z "$bin_path" ]; then
     err "Could not find '$BIN_NAME' in archive"
     return 1
@@ -248,15 +259,17 @@ main() {
     had_existing_bin=1
   fi
 
-  if [ "$VARIANT" = "full" ]; then
-    log "Installing ${BIN_NAME} (full variant) for ${os}/${arch}..."
-  else
-    log "Installing ${BIN_NAME} for ${os}/${arch}..."
+  log "Installing ${BIN_NAME} for ${os}/${arch}..."
+  if ! release_json="$(download_release_json)"; then
+    err "Could not read ${RELEASE_LABEL} of ${REPO} (${API_URL})."
+    if [ -n "$PINNED_VERSION" ]; then
+      err "Check that v${PINNED_VERSION} exists: https://github.com/${REPO}/releases"
+    fi
+    exit 1
   fi
-  release_json="$(download_release_json)"
-  asset_url="$(extract_asset_url "$release_json" "$os" "$arch" "$VARIANT" || true)"
+  asset_url="$(extract_asset_url "$release_json" "$os" "$arch" || true)"
   if [ -z "$asset_url" ]; then
-    err "No prebuilt binary found for ${os}/${arch} in the latest GitHub release."
+    err "No prebuilt binary found for ${os}/${arch} in ${RELEASE_LABEL}."
     err "Use a separate install method instead:"
     err "  Homebrew (macOS): brew tap microclaw/tap && brew install microclaw"
     err "  Build from source: https://github.com/${REPO}"
@@ -301,4 +314,7 @@ main() {
   fi
 }
 
-main "$@"
+# MICROCLAW_INSTALL_SOURCE_ONLY=1 lets a test source this file for its functions.
+if [ "${MICROCLAW_INSTALL_SOURCE_ONLY:-0}" != "1" ]; then
+  main "$@"
+fi

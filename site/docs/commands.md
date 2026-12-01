@@ -6,7 +6,7 @@ sidebar_position: 6
 
 MicroClaw supports the following slash commands in chat channels.
 
-Supported channels: Telegram, Discord, Slack, Feishu/Lark, IRC.
+Supported channels: Telegram, Discord, Slack, Feishu/Lark, generic webhook.
 
 ## Commands
 
@@ -15,11 +15,20 @@ Supported channels: Telegram, Discord, Slack, Feishu/Lark, IRC.
 | `/clear` | Clear current chat context (session + chat history) but keep scheduled tasks for that chat. |
 | `/reset` | Clear current chat context (session + chat history) and remove scheduled tasks for that chat. |
 | `/reset memory` | Clear current chat memory (chat AGENTS.md + structured memories) without clearing conversation or tasks. |
+| `/persona [reset]` | The SOUL in use, traits, humour, the bot's current mood and the last style line; `reset` puts the mood back to its baseline. See [Persona](./persona.md). |
+| `/dream [on\|off\|now\|log\|undo <run>]` | Dreaming in this chat: switch it on or off, dream now, list recent dreams with what each changed, or undo one. See [Inner life](./inner-life.md). |
+| `/agenda [all\|done <id>\|drop <id>]` | What the bot means to do in this chat: open loops, its own intents and watches. |
+| `/proactive [on\|off\|log]` | Whether the bot may speak first here; `log` lists its recent decisions, including why it stayed quiet. |
+| `/memory` | List the most recent memories this chat can see. In a group, you see chat-wide memories and your own, never another member's. |
+| `/memory search <text>` | Memories containing `<text>`. |
+| `/memory why <id>` | Where a memory came from (tool call, reflector run or "remember" request, and the message that led to it), when it was last recalled and into which turn, and what it replaced. |
+| `/memory fix <id> <text>` | Replace a memory's text (recorded as a user correction). |
+| `/memory forget <id>` | Delete a memory for good. Global memories can only be changed from a control chat. |
 | `/stop` | Abort the active run in the current chat. Does not clear session or chat history. |
 | `/skills` | List all currently available skills discovered by runtime. |
 | `/rewind` | List the most recent filesystem checkpoints for the current chat (newest first). Requires `checkpoints_enabled: true`. |
 | `/rewind <commit>` | Restore the chat's working directory to the given checkpoint hash. Hash must be 4–64 hex chars. |
-| `/reload-skills` | Reload skills from disk and return the reloaded count. |
+| `/reload-skills` | Re-check installed skills (ClawHub integrity) and report how many are available. Skills are read from disk on every turn, so edits apply without it. |
 | `/archive` | Archive current in-memory session as a markdown conversation file. |
 | `/usage` | Show usage and memory observability summary for current chat. |
 | `/status` | Show current provider/model (effective for this bot account) and current-chat status summary. |

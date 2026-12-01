@@ -353,6 +353,13 @@ impl SetupApp {
             }
         }
 
+        let web_password = self.field_value(web_password_key());
+        if !web_password.trim().is_empty() && web_password.trim().len() < 8 {
+            return Err(MicroClawError::Config(
+                "Web operator password must be at least 8 characters".into(),
+            ));
+        }
+
         let hooks_allow_raw = self.field_value(web_hooks_allow_request_session_key_key());
         if !hooks_allow_raw.trim().is_empty() {
             let _ = parse_boolish(&hooks_allow_raw, false).map_err(|_| {
@@ -482,9 +489,6 @@ impl SetupApp {
 
         for ch in DYNAMIC_CHANNELS {
             if self.channel_enabled(ch.name) {
-                if dynamic_channel_uses_minimal_setup(ch.name) {
-                    continue;
-                }
                 let bot_count_key = dynamic_bot_count_field_key(ch.name);
                 let bot_count = parse_bot_count(&self.field_value(&bot_count_key), &bot_count_key)?;
                 let mut seen_any = false;
@@ -827,7 +831,6 @@ impl SetupApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(unused_imports)]
     use crate::setup::test_prelude::*;
 
     #[test]

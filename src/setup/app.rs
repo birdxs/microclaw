@@ -79,8 +79,15 @@ impl SetupApp {
                     secret: false,
                 },
                 Field {
+                    key: web_password_key().into(),
+                    label: "Web operator password (optional; blank keeps the current one)".into(),
+                    value: String::new(),
+                    required: false,
+                    secret: true,
+                },
+                Field {
                     key: web_hooks_token_key().into(),
-                    label: "Web hook token (optional, for /hooks/* auth)".into(),
+                    label: "Web hook token (optional, for /api/v1/hooks/* auth)".into(),
                     value: existing
                         .get(web_hooks_token_key())
                         .cloned()
@@ -1907,7 +1914,6 @@ impl SetupApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(unused_imports)]
     use crate::setup::test_prelude::*;
 
     #[test]
@@ -2211,23 +2217,6 @@ channels:
     #[test]
     fn test_provider_preset_field_label_uses_default_model() {
         assert_eq!(SetupApp::provider_preset_field_labels()[3], "Default model");
-    }
-
-    #[test]
-    fn test_validate_local_accepts_minimal_weixin() {
-        let mut app = SetupApp::new();
-        if let Some(field) = app.fields.iter_mut().find(|f| f.key == "ENABLED_CHANNELS") {
-            field.value = "weixin".to_string();
-        }
-        if let Some(field) = app.fields.iter_mut().find(|f| f.key == "LLM_PROVIDER") {
-            field.value = "anthropic".to_string();
-        }
-        if let Some(field) = app.fields.iter_mut().find(|f| f.key == "LLM_API_KEY") {
-            field.value = "key".to_string();
-        }
-
-        let result = app.validate_local();
-        assert!(result.is_ok(), "validate_local failed: {result:?}");
     }
 
     #[test]

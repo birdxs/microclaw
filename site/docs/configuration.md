@@ -8,6 +8,8 @@ All configuration is via `microclaw.config.yaml`.
 
 For anti-drift defaults, use [Generated Config Defaults](./generated-config-defaults) and [Generated Provider Matrix](./generated-provider-matrix), produced from code by `scripts/generate_docs_artifacts.mjs`.
 
+Which providers were tested against a release, and how to test yours with your own key, is on the [Provider Regression Matrix](./provider-matrix) page (`microclaw canary providers`).
+
 ## Required
 
 | Key | Description |
@@ -19,7 +21,7 @@ At runtime, at least one channel must be enabled:
 - Discord (`channels.discord.accounts.<id>.bot_token`)
 - Slack (per-account tokens under `channels.slack.accounts.<id>`)
 - Feishu/Lark (per-account credentials under `channels.feishu.accounts.<id>`)
-- IRC (`channels.irc.server` + `channels.irc.nick` + `channels.irc.channels`)
+- Generic webhook (`channels.webhook.accounts.<name>` with `token` and `outbound_url` or `outbound_command`)
 - Web UI (`web_enabled: true`)
 
 ## Optional
@@ -69,6 +71,11 @@ At runtime, at least one channel must be enabled:
 | `provider_presets.<id>` | `{}` | Optional reusable provider profiles for channel/bot overrides. Each profile can define `provider`, `api_key`, `llm_base_url`, `llm_user_agent`, `default_model`, and `show_thinking` |
 | `show_thinking` | `false` | Show model reasoning/thinking text in channel output when the selected provider/profile supports it |
 | `llm_base_url` | provider preset default | Optional custom base URL |
+| `llm_connect_timeout_secs` | `30` | Seconds to wait for a connection to the model provider (`0` = no limit) |
+| `llm_stream_idle_timeout_secs` | `180` | A streaming model call that receives no data for this long ends with a retryable error instead of hanging the chat (`0` = no limit) |
+| `llm_request_timeout_secs` | `600` | Wall-clock limit of one non-streaming model call (`0` = no limit) |
+| `max_bash_timeout_secs` | `600` | Upper bound for the `timeout_secs` the model asks `bash` for; a configured bash timeout (`tool_timeout_overrides.bash` / `default_tool_timeout_secs`) above it is kept |
+| `queued_message_ack` | `true` | On chat channels, a message that has to wait behind a running turn gets one short notice per turn ("still working on the previous message"), in the chat's language (Chinese or English) |
 | `openai_compat_body_overrides` | `{}` | Global request-body overrides for OpenAI-compatible providers (`openai`, `openrouter`, `deepseek`, `ollama`, etc.) |
 | `openai_compat_body_overrides_by_provider` | `{}` | Provider-specific OpenAI-compatible request-body overrides (keyed by provider name, case-insensitive) |
 | `openai_compat_body_overrides_by_model` | `{}` | Model-specific OpenAI-compatible request-body overrides (keyed by exact model name) |
@@ -77,14 +84,16 @@ At runtime, at least one channel must be enabled:
 | `override_timezone` | unset | Optional IANA timezone override (for example `Asia/Shanghai`). Default behavior uses detected system timezone; override is applied only when this field is set. |
 | `working_dir_isolation` | `chat` | Working directory isolation mode for `bash/read_file/write_file/edit_file/glob/grep`: `shared` uses `working_dir/shared`, `chat` isolates each chat under `working_dir/chat/<channel>/<chat_id>` |
 | `high_risk_tool_user_confirmation_required` | `true` | Require explicit user confirmation before high-risk tool execution (for example `bash`) |
-| `sandbox.mode` | `off` | Bash execution mode: `off` runs on host; `all` routes bash tool calls to sandbox containers |
-| `sandbox.backend` | `auto` | Sandbox backend (`auto`/`docker`/`podman`) |
+| `sandbox.mode` | `off` | Bash execution mode: `off` runs on host; `all` runs bash tool calls in the sandbox (container or local OS sandbox) |
+| `sandbox.backend` | `auto` | Sandbox backend: `auto` (Docker when it runs, else the local OS sandbox), `docker`, `podman`, `local` (bubblewrap/Landlock on Linux, Seatbelt on macOS; see [Sandbox](#container-sandbox)) |
+| `sandbox.writable_roots` | `[]` | Local OS sandbox: extra directories commands may write, besides the working directory, the temp directory and common tool caches |
+| `sandbox.credential_env_allowlist` | `[]` | Exact names of credential-like environment variables that sandboxed commands still receive (both backends) |
 | `sandbox.image` | `ubuntu:25.10` | Base image used for sandbox containers |
 | `sandbox.container_prefix` | `microclaw-sandbox` | Prefix for sandbox container names |
 | `sandbox.security_profile` | `hardened` | Sandbox privilege profile: `hardened` (`--cap-drop ALL --security-opt no-new-privileges`), `standard` (default container caps), `privileged` (`--privileged`) |
 | `sandbox.cap_add` | `[]` | Optional extra Linux capabilities added with `--cap-add` (applies to `hardened` and `standard`) |
-| `sandbox.no_network` | `true` | If true, sandbox containers run with `--network=none` |
-| `sandbox.require_runtime` | `true` | If true and configured container runtime is unavailable while `sandbox.mode=all`, command fails fast instead of host fallback |
+| `sandbox.no_network` | `true` | If true, sandboxed commands have no network: containers run with `--network=none`; the local sandbox unshares the network (bubblewrap), denies it and DNS (Seatbelt) or blocks TCP (Landlock, newer kernels) |
+| `sandbox.require_runtime` | `true` | If true and no sandbox can run while `sandbox.mode=all`, commands fail fast instead of running on the host; with `false` they run on the host, a warning is logged at startup and each result carries a notice |
 | `sandbox.mount_allowlist_path` | unset | Optional external mount allowlist file (one allowed root path per line) |
 | `max_tokens` | `8192` | Max tokens per LLM response |
 | `max_tool_iterations` | `100` | Max tool-use loop iterations per message |
@@ -129,7 +138,8 @@ At runtime, at least one channel must be enabled:
 | `subagents.announce_relay_interval_secs` | `15` | Polling interval for retrying pending completion notices back to parent chats |
 | `subagents.max_tokens_per_run` | `400000` | Per-run token budget ceiling used by `sessions_spawn` and `subagents_orchestrate` |
 | `subagents.orchestrate_max_workers` | `5` | Worker cap for `subagents_orchestrate` fan-out |
-| `subagents.announce_to_chat` | `true` | Post sub-agent completion notices back into the parent chat |
+| `subagents.report_to_parent` | `true` | When a top-level run ends (completed, failed, timed out or cancelled), hand a labelled, clipped result (`[sub-agent <label> finished: <status>]`) to the chat's main agent as a follow-up message — folded into a running turn, or answered by a turn of its own — so the main agent writes the reply, delivered like any other (usage footer, outbox). The turn acts for the person who started the run. Runs stopped with `/stop` and runs a `subagents_orchestrate wait=true` call collects itself are not reported |
+| `subagents.announce_to_chat` | `false` | Also post the raw sub-agent status notice (status, tokens, clipped result) straight into the parent chat |
 | `subagents.thread_bound_routing_enabled` | `true` | Route thread replies to the currently focused sub-agent when supported |
 | `subagents.acp.enabled` | `false` | Enable ACP-backed external subagent execution for `sessions_spawn(runtime="acp")` |
 | `subagents.acp.command` | unset | Inline default ACP worker command used when no named target is selected |
@@ -301,12 +311,45 @@ Behavior:
   - `privileged`: full container privilege (`--privileged`), debugging only
 - `sandbox.cap_add` appends `--cap-add` entries for `hardened` and `standard`.
 - Runtime backend selection:
-  - `backend: "auto"`: Docker only (backward-compatible default behavior)
+  - `backend: "auto"`: Docker when `docker info` works, otherwise the local OS sandbox below
   - `backend: "docker"`: Docker only
   - `backend: "podman"`: Podman only
-- `sandbox.mode: "all"` + configured runtime unavailable:
-  - `require_runtime: false`: fallback to host with warning.
-  - `require_runtime: true`: fail fast.
+  - `backend: "local"`: the local OS sandbox only
+- `sandbox.mode: "all"` + no sandbox available:
+  - `require_runtime: true` (default): fail fast, with an error naming what is missing.
+  - `require_runtime: false`: run on the host; logged at startup, and every command result ends with a note that it ran without a sandbox.
+- Credential-like variables (`*API_KEY*`, `*_KEY`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*CREDENTIAL*`, …) from tool and skill dotenv files are withheld unless named in `credential_env_allowlist`.
+
+### Local OS sandbox (`backend: local`)
+
+No container: commands run on the host with its toolchains, confined by the operating system.
+
+```yaml
+sandbox:
+  mode: "all"
+  backend: "local"     # or "auto" without Docker
+  no_network: true
+  require_runtime: true
+  writable_roots: []   # extra writable directories, e.g. ["~/.m2"]
+  credential_env_allowlist: []
+```
+
+| Platform | Mechanism | Hides credential paths | Network off |
+|---|---|---|---|
+| Linux | bubblewrap (`bwrap`, needs unprivileged user namespaces) | yes | network namespace |
+| Linux without working bwrap | Landlock (kernel 5.13+) | **no** (write confinement only) | TCP blocked on kernel 6.7+ |
+| macOS | Seatbelt (`/usr/bin/sandbox-exec`) | yes | denied, DNS included |
+| Windows | none | — | — |
+
+On Windows there is no OS sandbox: use the Docker backend (Docker Desktop) or run MicroClaw inside WSL2, where the Linux row applies. The Server refuses to start with `sandbox.mode: all` on Windows when neither works, instead of running commands unconfined.
+
+What a sandboxed command can and cannot do:
+
+- Write: the working directory, the temp directories, common tool caches (`~/.cache`, `~/.cargo`, `~/.rustup`, `~/.npm`, `~/.gradle`, `~/.m2`, `~/go`, `~/Library/Caches`, …) and `writable_roots`. Everything else is read-only.
+- Read: everything except these paths under the home directory, which are hidden: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.config/gh`, `~/.config/hub`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, `~/.gem/credentials`, `~/.terraform.d/credentials.tfrc.json`, `~/.cargo/credentials.toml` (the rest of `~/.cargo` stays writable), `~/Library/Keychains` and `~/.microclaw`.
+- `~/.microclaw` stays hidden when the working directory is inside it (the default `~/.microclaw/working_dir`): the config file, database and runtime data cannot be read or listed; only the working directory is usable.
+- Environment: the command does not inherit credential-like variables (the names above, plus every `MICROCLAW_*` variable) from the MicroClaw process, unless the exact name is in `credential_env_allowlist`. `PATH`, `HOME`, locale and other variables are kept.
+- Landlock cannot hide files: with it, hidden paths are readable; install bubblewrap for the full sandbox. `microclaw doctor sandbox` says which mechanism is active.
 
 Quick opt-in:
 
@@ -334,25 +377,7 @@ If set, it overrides global `bot_username` for that channel.
   - At least one enabled `channels.slack.accounts.<id>` with both `bot_token` and `app_token`
 - Feishu/Lark enabled:
   - At least one enabled account with `channels.feishu.accounts.<id>.app_id` and `channels.feishu.accounts.<id>.app_secret`
-- IRC enabled: `channels.irc.server`, `channels.irc.nick`, and `channels.irc.channels` are required. Optional: `port`, `password`, `mention_required`, `tls`, `tls_server_name`, `tls_danger_accept_invalid_certs`.
 - Web-only mode is valid: keep `web_enabled: true` (default) and leave other channel tokens empty.
-
-### IRC channel keys
-
-| Key | Default | Description |
-|---|---|---|
-| `channels.irc.server` | unset | IRC server host or IP |
-| `channels.irc.port` | `"6667"` | IRC port |
-| `channels.irc.nick` | unset | IRC bot nick |
-| `channels.irc.username` | unset | IRC username (defaults to nick when empty) |
-| `channels.irc.real_name` | `"MicroClaw"` | IRC real name sent in USER command |
-| `channels.irc.channels` | unset | Comma-separated channel list (for example `#general,#ops`) |
-| `channels.irc.password` | unset | Optional IRC server password |
-| `channels.irc.model` | unset | Optional model override for IRC bot |
-| `channels.irc.mention_required` | `"true"` | Whether channel messages require mention to trigger reply |
-| `channels.irc.tls` | `"false"` | Enable IRC TLS connection |
-| `channels.irc.tls_server_name` | unset | Optional TLS SNI/server name override |
-| `channels.irc.tls_danger_accept_invalid_certs` | `"false"` | Accept invalid TLS certs (testing only) |
 
 ## Supported `llm_provider` values
 
@@ -377,6 +402,27 @@ If set, it overrides global `bot_username` for that channel.
 - OAuth token source: `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`)
 - or configure `api_key` for your OpenAI-compatible proxy endpoint
 
+## Usage, budgets, operators and audit (1.1)
+
+| Key | Default | Description |
+|---|---|---|
+| `usage_footer` | `off` | One line with the turn's tokens under every final reply: `off`, `tokens` or `cost` (adds the estimated cost when the model has a price) |
+| `channels.<name>.usage_footer` | inherit | Per-channel override (also `channels.<name>.accounts.<id>.usage_footer`) |
+| `model_prices[].provider` | unset | Limit a price entry to one provider name or profile alias |
+| `model_prices[].cached_input_per_million_usd` | unset | Price of prompt tokens served from the provider cache; unset = normal input price |
+| `budgets.daily_tokens` / `budgets.daily_cost_usd` | `0` (off) | All chats together, per calendar day in `timezone` |
+| `budgets.per_chat_daily_tokens` / `budgets.per_chat_daily_cost_usd` | `0` (off) | One chat, per day |
+| `budgets.per_session_tokens` / `budgets.per_session_cost_usd` | `0` (off) | One chat session, until `/reset` |
+| `budgets.per_task_run_tokens` / `budgets.per_task_run_cost_usd` | `0` (off) | One scheduled task run |
+| `budgets.exempt_control_chats` | `true` | Control chats skip the per-chat and per-session limits |
+| `operators` | `{}` | Operator sender ids per channel instance, e.g. `{telegram: ["123"], webhook.ops: [alice]}` |
+| `channels.<name>.operators` | unset | Operator sender ids of a channel (also `channels.<name>.accounts.<id>.operators`); unset = everyone may use every tool |
+| `tool_audit.enabled` | `true` | Record every tool call in the audit trail |
+| `tool_audit.retention_days` | `90` | Delete audit rows older than this; `0` keeps them |
+
+See [Usage, Cost and Budgets](./usage-and-budgets) and
+[Permissions](./permissions#operators-per-sender-tool-policy).
+
 ## Multi-chat permissions
 
 `control_chat_ids` defines which chats can perform cross-chat tool actions.
@@ -398,16 +444,10 @@ If either switch is off, MicroClaw degrades gracefully to keyword retrieval + Ja
 
 ### Build examples
 
-Default build (all channels except Matrix, MCP included, no sqlite-vec):
+Default build (every channel, MCP included, no sqlite-vec):
 
 ```sh
 cargo build --release
-```
-
-Full build (adds Matrix channel):
-
-```sh
-cargo build --release --features full
 ```
 
 Enable sqlite-vec explicitly:
@@ -450,7 +490,7 @@ Features:
 - safe `microclaw.config.yaml` write with backup in `microclaw.config.backups/` (latest 50 kept)
 - supports multi-account JSON editing (`channels.<name>.accounts`) for Telegram/Discord/dynamic channels
 - supports per-bot `soul_path` picker (Telegram + dynamic channels): choose from discovered `souls/*.md` or manual filename/path input
-- Web Settings panel supports the same per-bot `soul_path` picker and account editing path
+- the Web UI's **Channels & Model** page supports the same per-bot `soul_path` picker and account editing for Telegram, Discord, Slack and Feishu
 
 Preset providers:
 - `openai`

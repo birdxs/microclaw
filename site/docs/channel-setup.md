@@ -13,7 +13,6 @@ Each channel guide includes:
 - token/credential provisioning
 - account-based bot setup
 - multi-bot setup
-- QR login where applicable
 - verification checklist
 - official external links
 
@@ -23,8 +22,31 @@ Each channel guide includes:
 - [Discord](./channel-setup-discord)
 - [Slack](./channel-setup-slack)
 - [Feishu / Lark](./channel-setup-feishu-lark)
-- [Weixin](./channel-setup-weixin)
-- [IRC](./channel-setup-irc)
+- [Generic webhook](./channel-setup-webhook): any other platform, through a small bridge you run
+- Web UI (below)
+
+DingTalk, QQ, WhatsApp, Signal, Nostr, Email and iMessage were removed in
+1.0.0, Weixin and IRC in 1.1.1. A config that still has one of those
+sections fails at load, and `microclaw upgrade --dry-run` prints the webhook
+account that replaces it; see
+[Migrating from the removed channels](./channel-setup-webhook#migrating-from-the-removed-channels).
+
+## What each channel can do
+
+The [channel capability matrix](./generated-channel-capabilities) lists, per
+channel: message editing (progress heartbeat), buttons (approval prompts),
+files, threads, reply quotes, typing indicator, pinning, idempotent sends and
+the text length limit. It is generated from the declarations in
+`src/channels/capabilities.rs`, the same values the runtime uses.
+
+Three features follow from those capabilities on every channel:
+
+- **Progress heartbeat**: on channels that can edit a message, opt in with
+  `channels.<name>.progress_updates.enabled: true`.
+- **Approval prompts**: buttons where the channel has them, otherwise a text
+  prompt answered with `1`, `2` or `3`.
+- **File-diff messages**: sent as ```` ```diff ```` messages when
+  `file_diffs_in_chat` is on and the channel's `progress_updates` is enabled.
 
 ## Web UI
 

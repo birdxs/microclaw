@@ -1,21 +1,33 @@
 # MicroClaw configuration
 # Copy this file to microclaw.config.yaml and fill in the required values.
+
+# Config format version (1 = MicroClaw 1.x). Unknown keys are an error.
+version: 1
+
 # LLM provider (anthropic, openai-codex, ollama, openai, openrouter, deepseek, google, etc.)
 llm_provider: "anthropic"
 # API key for LLM provider (optional for ollama; openai-codex supports OAuth or api_key)
 api_key: ""
 # Model name (leave empty for provider default)
 model: ""
-# Optional token pricing table for /usage cost estimation.
-# Prices are USD per 1M tokens, matched by exact model name.
-# Add a "*" row as fallback for unknown models if desired.
+# Optional token pricing table for the usage footer, /usage and cost budgets.
+# Prices are USD per 1M tokens, matched by model name (a "-<date>" suffix
+# matches too); `provider` limits an entry to one provider name or profile
+# alias. Entries win over the built-in list prices; a model with no price
+# shows tokens only. Add a "*" row as fallback for unknown models if desired.
 # model_prices:
-#   - model: "claude-sonnet-4-5-20250929"
-#     input_per_million_usd: 3.0
-#     output_per_million_usd: 15.0
+#   - provider: "deepseek"
+#     model: "deepseek-chat"
+#     input_per_million_usd: 0.28
+#     output_per_million_usd: 0.42
+#     cached_input_per_million_usd: 0.028
 #   - model: "*"
 #     input_per_million_usd: 0.0
 #     output_per_million_usd: 0.0
+
+# One line with the turn's tokens under every final reply: off | tokens | cost.
+# Override per channel with channels.<name>.usage_footer.
+# usage_footer: off
 # Custom base URL (optional, null to use provider default)
 # llm_base_url: null
 
@@ -43,10 +55,22 @@ max_tool_iterations: 100
 # user_message_language: en
 # Inject pending messages into the active agent loop between iterations (mid-turn injection)
 enable_mid_turn_injection: true
-# On non-web channels (Telegram, Discord, Slack, Feishu, Matrix, WeChat),
+# On non-web channels (Telegram, Discord, Slack, Feishu, webhook),
 # send a small ack message when a mid-turn injection happens so the user
 # sees their follow-up was received instead of waiting for the turn to end.
 mid_turn_injection_echo: true
+# On chat channels, answer a message that has to wait behind a running turn
+# with one short notice per turn ("still working on the previous message"),
+# in the chat's language.
+# queued_message_ack: true
+# Model HTTP time limits: a hung provider ends the call with a retryable
+# error instead of hanging the chat (0 = no limit).
+# llm_connect_timeout_secs: 30
+# llm_stream_idle_timeout_secs: 180   # longest gap without data on a streaming call
+# llm_request_timeout_secs: 600       # wall-clock limit of a non-streaming call
+# Upper bound for the timeout_secs the model asks bash for (a configured
+# bash timeout above it is kept).
+# max_bash_timeout_secs: 600
 # Chat history context size
 max_history_messages: 50
 # Maximum inbound Telegram document size in MB
@@ -80,15 +104,16 @@ working_dir: "./tmp"
 high_risk_tool_user_confirmation_required: true
 working_dir_isolation: "chat"
 # IANA timezone for scheduling (e.g. "US/Eastern", "Europe/London")
-timezone: "UTC"
+# override_timezone: "UTC"   # default: the system timezone
 
 # Web-search backend used by the `web_search` and `deep_research` tools.
 # Defaults to DuckDuckGo (no API key). A backend selected without its
 # credentials/endpoint transparently degrades to DuckDuckGo instead of failing.
-#   backend: duckduckgo | searxng | brave | tavily | keenable
+#   backend: duckduckgo | searxng | brave | tavily | keenable | specstream
 #   searxng_base_url: self-hosted SearXNG instance (great on a $5 VPS; no key)
 #   brave_api_key / tavily_api_key: API keys for the hosted providers
 #   keenable_api_key: optional; Keenable also works key-free (rate-limited)
+#   specstream_api_key: SpecStream Search API key
 #   max_results: results per query (default 8, capped at 20)
 # web_search:
 #   backend: searxng
@@ -96,6 +121,7 @@ timezone: "UTC"
 #   brave_api_key: ""
 #   tavily_api_key: ""
 #   keenable_api_key: ""
+#   specstream_api_key: ""
 #   max_results: 8
 
 # Outbound guardrail — scans delivered bot messages for credential-like strings
@@ -307,7 +333,8 @@ channels:
     # Live progress heartbeat during long agent turns (off by default).
     # First trigger sends a "⏳ Working…" message, later updates edit it in
     # place, and it flips to "✅ Done" when the turn finishes. Supported on
-    # telegram / discord / slack (same block shape under each channel).
+    # every channel that can edit a message: telegram, discord, slack, feishu
+    # (same block shape under each channel).
     # progress_updates:
     #   enabled: true
     #   groups: false                # also emit in group chats (default: private only)
@@ -338,30 +365,40 @@ channels:
   #   # webhook_path: "/feishu/events"
   #   # verification_token: ""
   #   # encrypt_key: ""
-  # matrix:
-  #   enabled: false
-  #   homeserver_url: "https://matrix.org"
-  #   access_token: "syt_xxx"
-  #   bot_user_id: "@microclaw:matrix.org"
-  #   # allowed_room_ids: ["!roomid:matrix.org"]
-  #   # allowed_user_ids: ["@alice:matrix.org"]   # DM sender allowlist (empty = allow all DMs)
-  #   # mention_required: true
-  # whatsapp:
-  #   enabled: false
-  #   access_token: "EAA..."
-  #   phone_number_id: "1234567890"
-  #   webhook_verify_token: ""
-  #   webhook_path: "/whatsapp/webhook"
-  #   # Optional sender allowlist
-  #   # allowed_user_ids: ["15551234567"]
-  #   # Optional Graph API version override
-  #   # api_version: "v21.0"
+  #   topic_mode: false              # reply inside the thread of the inbound message
+  #   ack_reaction: false            # react to each inbound message as a read receipt
+  #   progress_updates:              # same shape as channels.telegram.progress_updates
+  #     enabled: true
+  #
+  # Generic webhook channel: any other platform through a bridge you run.
+  # Inbound:  POST /api/v1/channels/webhook/<account>/messages  (Bearer token)
+  # Outbound: POST to outbound_url, or run outbound_command.
+  # Needs channels.web (the route is served by the web server).
+  # Protocol: https://microclaw.ai/docs/channel-setup-webhook
+  # webhook:
+  #   accounts:
+  #     dingtalk:
+  #       token: "a-long-random-secret"              # required
+  #       outbound_url: "http://127.0.0.1:9000/out"
+  #       # outbound_token: ""                       # Bearer token on outbound POSTs
+  #       # allowed_senders: []
+  #       # max_text_len: 2000
+  #     signal:
+  #       token: "another-secret"
+  #       # A list runs without a shell; the message arrives in
+  #       # MICROCLAW_WEBHOOK_TEXT / MICROCLAW_WEBHOOK_CHAT_ID and as JSON on stdin.
+  #       outbound_command: ["/usr/local/bin/send-signal"]
+  #
+  # Removed in 1.0.0: dingtalk, qq, whatsapp, signal, nostr, email, imessage;
+  # removed in 1.1.1: weixin, irc. A section with one of those names fails at
+  # load; move it to channels.webhook.accounts.<name> (`microclaw upgrade
+  # --dry-run` prints the block for your settings).
 
 # Agent-to-agent HTTP integration (optional)
 # Exposes:
 # - /.well-known/agent.json
-# - /api/a2a/agent-card
-# - /api/a2a/message
+# - /api/v1/a2a/agent-card
+# - /api/v1/a2a/message
 # Built-in tools:
 # - a2a_list_peers
 # - a2a_send
@@ -401,7 +438,9 @@ web_run_history_limit: 512
 web_session_idle_ttl_seconds: 300
 
 # Soul file: defines your bot's personality, voice, values, and behavior.
-# Supports markdown format. If not set, checks data_dir/SOUL.md then ./SOUL.md.
+# Supports markdown format, with optional `persona:` YAML frontmatter (traits,
+# humour, verbal tics, phrases to avoid, mood baseline; see site/docs/persona.md).
+# If not set, checks data_dir/SOUL.md then ./SOUL.md.
 # Per-chat overrides: place SOUL.md in <data_dir>/runtime/groups/<chat_id>/SOUL.md
 # soul_path: "./SOUL.md"
 
@@ -423,16 +462,25 @@ web_session_idle_ttl_seconds: 300
 #   credential_env_allowlist: []
 #   # mount_allowlist_path: "~/.microclaw/sandbox-mount-allowlist.txt"
 #
-# Lighter alternative without containers: the OS sandbox (bubblewrap on Linux,
-# Seatbelt on macOS). Commands keep the host toolchain but write only the
-# working directory, the temp directory and common tool caches, and cannot
-# read ~/.ssh, ~/.aws, ~/.microclaw and similar credential directories.
+# backend "auto" uses Docker when `docker info` works and otherwise falls back
+# to the local OS sandbox below; require_runtime: true refuses commands when
+# neither is available instead of running them on the host.
+#
+# Lighter alternative without containers: the OS sandbox (bubblewrap, else
+# Landlock, on Linux; Seatbelt on macOS; not available on Windows, use Docker
+# or WSL2). Commands keep the host toolchain but write only the working
+# directory, the temp directory and common tool caches; cannot read ~/.ssh,
+# ~/.aws, ~/.config/gh, ~/.npmrc, ~/.microclaw (except the working directory
+# inside it) and similar credential paths; and do not inherit credential-like
+# environment variables (*_API_KEY, *TOKEN*, *SECRET*, MICROCLAW_*, ...)
+# unless listed in credential_env_allowlist.
 # sandbox:
 #   mode: "all"
 #   backend: "local"
 #   no_network: false
-#   require_runtime: false
+#   require_runtime: true          # false = run on the host (with a notice) when no sandbox works
 #   writable_roots: []             # extra writable directories, e.g. ["~/.m2"]
+#   credential_env_allowlist: []
 
 # Concurrent sub-agents (the "specialist team" that runs tasks in the background).
 # All fields are optional and shown with their defaults.
@@ -440,7 +488,8 @@ web_session_idle_ttl_seconds: 300
 #   max_concurrent: 4              # global cap on simultaneously running sub-agents
 #   max_active_per_chat: 5         # cap on active runs per chat
 #   run_timeout_secs: 900          # per-run timeout
-#   announce_to_chat: false        # keep internal run details out of user chats; opt in for debugging
+#   report_to_parent: true         # a finished run's result goes back to the main agent, which writes the reply
+#   announce_to_chat: false        # also post the raw status notice to the chat; opt in for debugging
 #   fan_in_summary: false          # when a batch of child tasks all finish, post one combined summary
 #   progress_reports: false        # keep progress internal; opt in to post mid-run updates to chat
 #   # How often a long-running sub-agent may post a "📊 progress" update (seconds).
@@ -480,6 +529,35 @@ web_session_idle_ttl_seconds: 300
 # token_budget:
 #   daily_per_chat: 0
 #   exempt_control_chats: true
+
+# Budgets (0 = off). A turn over a limit is not started; a turn that crosses
+# one stops at the next step; a scheduled run over a limit ends failed with
+# reason `budget`. Days are calendar days in `timezone`; costs count only
+# priced models (see model_prices).
+# budgets:
+#   daily_tokens: 0
+#   daily_cost_usd: 0
+#   per_chat_daily_tokens: 0
+#   per_chat_daily_cost_usd: 0
+#   per_session_tokens: 0
+#   per_session_cost_usd: 0
+#   per_task_run_tokens: 0
+#   per_task_run_cost_usd: 0
+#   exempt_control_chats: true
+
+# Operator sender ids per channel instance. On a channel with a list, only
+# operators can trigger shell commands, file writes, exec scheduling and other
+# high-risk tools; everyone else gets a short refusal. Also settable as
+# channels.<name>.operators. Unset = everyone (and `doctor` warns).
+# operators:
+#   telegram: ["123456789"]
+#   webhook.ops: ["alice"]
+
+# Every tool call is recorded (sender, tool, risk, outcome, duration) for the
+# Activity list and /api/v1/audit/tool-calls.
+# tool_audit:
+#   enabled: true
+#   retention_days: 90
 
 # Operational webhook alerts: a supervised loop polls runtime health and POSTs
 # a JSON alert ({class, message, generated_at}) to webhook_url when a condition
@@ -521,6 +599,65 @@ web_session_idle_ttl_seconds: 300
 #   min_interval_secs: 900         # at most one unprompted interjection per chat per this window
 #   lookback_mins: 10              # only consider chats with user messages this recent
 
+# Persona layer on top of SOUL.md (see the optional `persona:` frontmatter in
+# SOUL.md and site/docs/persona.md). Interactive turns on chat channels only;
+# it shapes wording, never which tools run. No extra LLM calls.
+# persona:
+#   expression_variation: true     # vary length/opener/humour/emoji per turn, avoid repeating recent openers
+#   affect:
+#     enabled: false               # the bot's own mood (pleasure/arousal/dominance), per chat
+#     half_life_hours: 6           # how fast the mood drifts back to the SOUL baseline
+#   rapport_memory: true           # keep running jokes as RAPPORT memories, recall them when humour fits
+#   disabled_channels: []          # e.g. ["slack"] to keep a work channel plain
+#   extra_channels: []             # further chat channels (an embedding host's own chat surface)
+
+# Let the browser tool open localhost / private-network addresses (to test a
+# local dev server). Off by default; cloud metadata hosts stay blocked.
+# browser_allow_private_network: false
+
+# Honesty and safety on chat channels, above SOUL.md and the persona layer
+# (site/docs/inner-life.md). Both checks are on by default.
+# safety:
+#   ai_disclosure: true            # never claim to be human; a reminder when someone asks
+#   first_contact_notice: ""       # e.g. "I'm an AI assistant." before the first reply in each chat
+#   crisis:
+#     enabled: true                # self-harm / suicide signals: persona off, fixed safety reply first
+#     mode: guided                 # guided: fixed reply + careful model reply; fixed: fixed reply only
+#     reply: ""                    # replaces the built-in reply (English / Chinese with hotlines)
+#     notify_operator: true        # tell task_failure_fallback_chat_id / first control chat (no text)
+#     extra_patterns: []           # more phrases that count as a signal
+
+# Dreaming: while a chat is quiet, one budgeted model pass tidies its memories
+# (merge duplicates, settle conflicts, archive weak ones) and lists open loops
+# in the agenda. Every change is logged (/dream log) and can be undone. OFF by
+# default; once enabled, only chats switched on with `/dream on` dream.
+# dreaming:
+#   enabled: false
+#   all_chats: false               # dream everywhere instead of per chat
+#   idle_hours: 4
+#   min_interval_hours: 20
+#   max_archive_ratio: 0.25        # refuse a run that archives more than this share
+#   weak_after_days: 30            # "weak" = never recalled and older than this
+#   max_input_tokens: 24000        # skip the run when the prompt would be larger
+#   recent_messages: 200
+#   # model: claude-haiku-4-5      # default: aux_models.reflector, then the main model
+
+# Proactive turns: the bot may speak first when an agenda item falls due or a
+# watched topic comes up (and, opt-in, in group talk or after a long silence).
+# A cheap motive check decides first; silence is the default; every decision is
+# logged (/proactive log). OFF by default; once enabled, only chats switched on
+# with `/proactive on`. Replaces `interjection` / `idle_checkin` when enabled.
+# proactive:
+#   enabled: false
+#   all_chats: false
+#   threshold: 0.7                 # motive needed to speak (persona and mood move it a little)
+#   daily_token_cap_per_chat: 30000
+#   min_interval_mins: 60          # between unprompted messages (agenda items are exempt)
+#   quiet_hours: "22:00-08:00"     # chat's local time; due items wait until it ends
+#   group_interjection: false
+#   idle_checkin_hours: 0          # 0 = off
+#   # evaluator_model: claude-haiku-4-5
+
 # Multimedia tools. All OFF by default. Credentials are shared via media.api_key
 # / media.base_url (falling back to MICROCLAW_OPENAI_API_KEY, OPENAI_API_KEY, or
 # top-level openai_api_key / openai_base_url). Individual tools may override the
@@ -553,3 +690,10 @@ web_session_idle_ttl_seconds: 300
 #     segment_pause_ms: 500        # silence inserted between segments
 #     # base_url: ""               # podcast-specific endpoint (falls back to media.tts.base_url)
 #     # api_key: ""                # podcast-specific key (falls back to media.tts.api_key)
+
+# Chat that receives scheduled-task failure notices when the task's own chat
+# cannot be reached. Default: the first control_chat_ids entry.
+# task_failure_fallback_chat_id: 123456789
+
+# Automatic pre-upgrade backups kept in <data_dir>/backups (newest N).
+upgrade_backup_keep: 3

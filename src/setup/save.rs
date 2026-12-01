@@ -65,6 +65,32 @@ pub(crate) fn create_config_backup(path: &Path) -> Result<Option<String>, MicroC
     Ok(Some(backup_path.display().to_string()))
 }
 
+/// Store the wizard's Web operator password, if one was entered: hashed, in
+/// the database of the data directory the saved config points at. Existing
+/// Web sessions are revoked. Returns whether a password was written.
+pub(crate) fn apply_web_password(
+    config_path: &Path,
+    values: &HashMap<String, String>,
+) -> Result<bool, MicroClawError> {
+    let password = values
+        .get(web_password_key())
+        .map(|v| v.trim())
+        .unwrap_or_default();
+    if password.is_empty() {
+        return Ok(false);
+    }
+    if password.len() < 8 {
+        return Err(MicroClawError::Config(
+            "Web operator password must be at least 8 characters".into(),
+        ));
+    }
+    let config = crate::config::Config::load_from_path_for_headless(config_path)?;
+    let db = crate::db::Database::new(&config.runtime_data_dir())?;
+    db.upsert_auth_password_hash(&crate::web::hash_operator_password(password))?;
+    db.revoke_all_auth_sessions()?;
+    Ok(true)
+}
+
 pub(crate) fn save_config_yaml(
     path: &Path,
     values: &HashMap<String, String>,
@@ -449,9 +475,6 @@ pub(crate) fn save_config_yaml(
         .iter()
         .map(|ch| {
             let selected = channel_selected(ch.name);
-            if dynamic_channel_uses_minimal_setup(ch.name) {
-                return (ch, selected);
-            }
             let bot_count = parse_bot_count(
                 &get(&dynamic_bot_count_field_key(ch.name)),
                 &dynamic_bot_count_field_key(ch.name),
@@ -483,6 +506,7 @@ pub(crate) fn save_config_yaml(
 
     let mut yaml = String::new();
     yaml.push_str("# MicroClaw configuration\n\n");
+    yaml.push_str("# Config format version (1 = MicroClaw 1.x).\nversion: 1\n\n");
     yaml.push_str(
         "# Channel settings (set `enabled: false` to keep credentials without activating the channel)\n",
     );
@@ -635,11 +659,6 @@ pub(crate) fn save_config_yaml(
 
     for (ch, include) in &dynamic_channel_include {
         if !include {
-            continue;
-        }
-        if dynamic_channel_uses_minimal_setup(ch.name) {
-            yaml.push_str(&format!("  {}:\n", ch.name));
-            yaml.push_str(&format!("    enabled: {}\n", channel_selected(ch.name)));
             continue;
         }
         let bot_count_key = dynamic_bot_count_field_key(ch.name);
@@ -992,7 +1011,9 @@ pub(crate) fn save_config_yaml(
             lower == "true" || lower == "1" || lower == "yes"
         })
         .unwrap_or(false);
-    yaml.push_str("# Optional container sandbox for bash tool execution\n");
+    yaml.push_str(
+        "# Optional sandbox for bash tool execution (auto: Docker, else the local OS sandbox)\n",
+    );
     yaml.push_str("sandbox:\n");
     if sandbox_enabled {
         yaml.push_str("  mode: \"all\"\n");
@@ -1121,7 +1142,9 @@ pub(crate) fn try_save(
         &format!("Saving (3/3): writing {}", display_path),
         move || {
             let p = &save_path;
-            save_config_yaml(p, &values)
+            let backup = save_config_yaml(p, &values)?;
+            apply_web_password(p, &values)?;
+            Ok(backup)
         },
     ) {
         Ok(v) => v,
@@ -1158,7 +1181,9 @@ pub(crate) fn try_save_skip_online(
         &format!("Saving (2/2): writing {}", display_path),
         move || {
             let p = &save_path;
-            save_config_yaml(p, &values)
+            let backup = save_config_yaml(p, &values)?;
+            apply_web_password(p, &values)?;
+            Ok(backup)
         },
     ) {
         Ok(v) => v,
@@ -1178,8 +1203,6 @@ pub(crate) fn try_save_skip_online(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(unused_imports)]
-    use crate::setup::test_prelude::*;
 
     #[test]
     fn test_save_config_yaml() {
@@ -1395,30 +1418,42 @@ mod tests {
 
         let _ = fs::remove_file(&yaml_path);
     }
+}
+
+#[cfg(test)]
+mod web_password_tests {
+    use super::*;
 
     #[test]
-    fn test_save_config_yaml_keeps_weixin_minimal_when_selected() {
-        let yaml_path = std::env::temp_dir().join(format!(
-            "microclaw_setup_weixin_minimal_test_{}.yaml",
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-
+    fn wizard_password_is_stored_hashed_in_the_database_not_in_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("microclaw.config.yaml");
+        let data = dir.path().join("data");
+        std::fs::write(
+            &config,
+            format!(
+                "version: 1\nllm_provider: ollama\ndata_dir: \"{}\"\nchannels:\n  web:\n    enabled: true\n",
+                data.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
         let mut values = HashMap::new();
-        values.insert("ENABLED_CHANNELS".into(), "weixin".into());
-        values.insert("LLM_PROVIDER".into(), "anthropic".into());
-        values.insert("LLM_API_KEY".into(), "key".into());
+        assert!(!apply_web_password(&config, &values).unwrap());
+        values.insert(web_password_key().to_string(), "short".to_string());
+        assert!(apply_web_password(&config, &values).is_err());
+        values.insert(
+            web_password_key().to_string(),
+            "wizard-passw0rd".to_string(),
+        );
+        assert!(apply_web_password(&config, &values).unwrap());
 
-        save_config_yaml(&yaml_path, &values).unwrap();
-        let s = fs::read_to_string(&yaml_path).unwrap();
-        assert!(s.contains("\nchannels:\n"));
-        assert!(s.contains("  weixin:\n"));
-        assert!(s.contains("    enabled: true\n"));
-        assert!(!s.contains("default_account:"));
-        assert!(!s.contains("accounts:"));
-        assert!(!s.contains("    base_url:"));
-        assert!(!s.contains("    cdn_base_url:"));
-        assert!(!s.contains("    webhook_path:"));
-
-        let _ = fs::remove_file(&yaml_path);
+        let loaded = crate::config::Config::load_from_path_for_headless(&config).unwrap();
+        let db = crate::db::Database::new(&loaded.runtime_data_dir()).unwrap();
+        let hash = db.get_auth_password_hash().unwrap().unwrap();
+        assert!(!hash.contains("wizard-passw0rd"));
+        assert!(!crate::web::is_default_password_hash(&hash));
+        assert!(!std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("wizard-passw0rd"));
     }
 }
