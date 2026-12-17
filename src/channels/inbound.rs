@@ -467,7 +467,7 @@ async fn offer_approval_buttons(
     if !caps.buttons {
         return;
     }
-    let lang = state.config.user_message_language;
+    let lang = crate::messages::chat_language(&state.config, state.db.clone(), chat_id).await;
     let buttons = approval_buttons(lang, chat_id, chat_kind);
     if let Err(e) = out
         .adapter
@@ -1060,12 +1060,30 @@ async fn run_turn_and_deliver(
             }
             while tap.replay_rx.recv().await.is_some() {}
             let tap_result = tap.join.await.unwrap_or_default();
+            // A crisis reply or first-contact notice in front of a repeated
+            // answer is still owed to the chat.
+            let response = if streamed || tap_result.approval_requested {
+                response
+            } else {
+                tap_result.without_repeated_answer(response)
+            };
 
             let outcome = if streamed {
                 InboundOutcome::Replied
-            } else if tap_result.used_send_message_tool {
+            // A stopped run was already answered by whoever stopped it
+            // (`/stop`, the Stop button): the engine's own "aborted" line
+            // would be a second, English-only notice.
+            } else if response == microclaw::engine::run_control::STOPPED_TEXT {
+                InboundOutcome::ReplySuppressed
+            // A final reply that only repeats what `send_message` already
+            // delivered is not sent a second time. Anything else is the rest
+            // of the answer and is shown. An approval prompt is the turn's
+            // question to the person: it is always shown.
+            } else if !tap_result.approval_requested
+                && tap_result.final_reply_repeats_sent_text(&response)
+            {
                 info!(
-                    "{}: suppressing final response for chat {chat_id} because send_message already delivered output",
+                    "{}: not sending the final response for chat {chat_id} again: send_message already delivered the same text",
                     out.channel
                 );
                 InboundOutcome::ReplySuppressed
@@ -1131,13 +1149,24 @@ async fn run_turn_and_deliver(
             while tap.replay_rx.recv().await.is_some() {}
             let _ = tap.join.await;
             error!("{}: error processing message: {e}", out.channel);
-            if !should_suppress_user_error(&e) {
-                out.notice(&format!("Error: {e}"), &turn.reply_ctx).await;
-            }
+            out.notice(&turn_error_notice(&e), &turn.reply_ctx).await;
             InboundOutcome::Failed
         }
     };
     outcome
+}
+
+/// What the chat is told when a turn fails. A network error towards the
+/// model provider carries the request URL, so it is replaced by a plain
+/// sentence; saying nothing would leave the person waiting for a reply.
+fn turn_error_notice(error: &anyhow::Error) -> String {
+    if should_suppress_user_error(error) {
+        "I could not reach the model service just now, so this message was not answered. \
+         Please send it again in a moment."
+            .to_string()
+    } else {
+        format!("Error: {error}")
+    }
 }
 
 /// Answer the messages that were queued while a turn ran. They are already
@@ -1345,14 +1374,11 @@ async fn wait_for_turn(
     channel: &str,
     chat_id: i64,
 ) -> Option<crate::chat_turn_queue::TurnGuard> {
-    // `acquire` gives up after 60 s without the lock.
-    for _ in 0..60 {
-        if let Some(guard) = state.chat_turn_queue.acquire(channel, chat_id).await {
-            return Some(guard);
-        }
+    let guard = state.chat_turn_queue.acquire(channel, chat_id).await;
+    if guard.is_none() {
+        warn!("{channel}: chat {chat_id} stayed busy for an hour; a queued follow-up waits for the next turn");
     }
-    warn!("{channel}: chat {chat_id} stayed busy for an hour; a queued follow-up waits for the next turn");
-    None
+    guard
 }
 
 /// Where and as whom a follow-up turn on a chat channel answers.
@@ -1487,11 +1513,44 @@ pub struct ButtonTap {
     pub bot_username: String,
 }
 
-/// Handle a button tap: acknowledge it, store the choice as a synthetic
-/// `1`/`2`/`3` user reply and run a turn, so the pending-approval parsing
+/// Handle a button tap. Alert buttons (Stop / mute) go to
+/// `alert_notify`; an approval button is acknowledged, stored as a synthetic
+/// `1`/`2`/`3` user reply and answered by a turn, so the pending-approval parsing
 /// decides exactly as if the number had been typed. Returns `false` when the
 /// button is not one of ours.
 pub async fn process_button_tap(state: Arc<AppState>, tap: ButtonTap) -> bool {
+    if crate::alert_notify::process_alert_button(
+        &state,
+        &tap.channel,
+        &tap.button_id,
+        tap.clicker_id.as_deref(),
+        &tap.handle,
+    )
+    .await
+    {
+        return true;
+    }
+    if crate::approval_notify::parse_approval_button_id(&tap.button_id).is_some() {
+        let (channel, external) = (tap.channel.clone(), tap.handle.external_chat_id.clone());
+        let chat_id = call_blocking(state.db.clone(), move |db| {
+            db.find_chat_id(&channel, &external)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(chat_id) = chat_id else {
+            return false;
+        };
+        return crate::approval_notify::process_approval_button(
+            &state,
+            &tap.channel,
+            chat_id,
+            &tap.button_id,
+            tap.clicker_id.as_deref(),
+            &tap.handle,
+        )
+        .await;
+    }
     let Some((choice, chat_id, chat_kind)) = parse_approval_button_id(&tap.button_id) else {
         return false;
     };
@@ -1507,7 +1566,7 @@ pub async fn process_button_tap(state: Arc<AppState>, tap: ButtonTap) -> bool {
         thread: tap.thread.clone(),
     };
 
-    let lang = state.config.user_message_language;
+    let lang = crate::messages::chat_language(&state.config, state.db.clone(), chat_id).await;
     // Only an operator may answer an approval (`operators`).
     let actor = TurnActor::for_sender(&state.config, &tap.channel, tap.clicker_id.as_deref());
     if !actor.operator {
@@ -1557,7 +1616,16 @@ pub async fn process_button_tap(state: Arc<AppState>, tap: ButtonTap) -> bool {
 
     // The engine consumes the pending-approval marker and reads the stored
     // reply.
-    let turn_guard = state.chat_turn_queue.acquire(&tap.channel, chat_id).await;
+    let Some(turn_guard) = state.chat_turn_queue.acquire(&tap.channel, chat_id).await else {
+        // Another turn held the chat the whole time; running next to it
+        // would overwrite its session. The stored choice is read by the
+        // next turn.
+        warn!(
+            "{}: chat {chat_id} stayed busy; the button choice waits for the next turn",
+            tap.channel
+        );
+        return true;
+    };
     let usage_watermark = microclaw::engine::budget::usage_watermark(state.db.clone()).await;
     let _scope = microclaw::engine::turn_scope::enter(
         &tap.channel,
@@ -1580,7 +1648,7 @@ pub async fn process_button_tap(state: Arc<AppState>, tap: ButtonTap) -> bool {
         None,
         None,
         Some(&event_tx),
-        turn_guard,
+        Some(turn_guard),
     )
     .await;
     drop(event_tx);
@@ -1589,7 +1657,28 @@ pub async fn process_button_tap(state: Arc<AppState>, tap: ButtonTap) -> bool {
 
     match result {
         Ok(response) => {
-            if !tap_result.used_send_message_tool && !response.is_empty() {
+            let response = if tap_result.approval_requested {
+                response
+            } else {
+                tap_result.without_repeated_answer(response)
+            };
+            if response == microclaw::engine::run_control::STOPPED_TEXT {
+                // Whoever stopped the run has already said so.
+            } else if response.trim().is_empty() {
+                // As in the main path: a turn never ends in silence.
+                if !tap_result.approval_requested && tap_result.sent_texts.is_empty() {
+                    out.notice(EMPTY_REPLY_FALLBACK, &out.in_thread()).await;
+                    store_bot_message(
+                        &state,
+                        chat_id,
+                        &bot_username,
+                        EMPTY_REPLY_FALLBACK.to_string(),
+                    )
+                    .await;
+                }
+            } else if tap_result.approval_requested
+                || !tap_result.final_reply_repeats_sent_text(&response)
+            {
                 let footer = microclaw::engine::budget::turn_footer(
                     &state.config,
                     state.db.clone(),
@@ -1617,9 +1706,7 @@ pub async fn process_button_tap(state: Arc<AppState>, tap: ButtonTap) -> bool {
         }
         Err(e) => {
             error!("{}: approval callback turn failed: {e}", tap.channel);
-            if !should_suppress_user_error(&e) {
-                out.notice(&format!("Error: {e}"), &out.in_thread()).await;
-            }
+            out.notice(&turn_error_notice(&e), &out.in_thread()).await;
         }
     }
     true

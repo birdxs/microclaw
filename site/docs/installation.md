@@ -6,33 +6,35 @@ sidebar_position: 3
 
 ## System requirements
 
-- Rust 1.70+ (2021 edition) — only required for building from source; the installer ships prebuilt binaries
-- macOS, Linux, or Windows
+- Rust 1.93+ and Node.js 22+ — only required for building from source; the installer ships prebuilt binaries
+- macOS (Apple silicon or Intel), Linux (x86_64 or arm64, glibc 2.35+), or Windows (x86_64)
 - Internet access for chat + your selected LLM provider API
 - **Minimum hardware: 1 vCPU / 1 GB RAM** — microclaw is a single Rust binary with embedded SQLite, so it runs comfortably on a $5/month VPS (DigitalOcean, Hetzner, Vultr, etc.). No Python interpreter, no separate vector DB, no service mesh.
 
 ### Linux: glibc and OpenSSL
 
-The prebuilt Linux binaries are dynamically linked against **glibc 2.39** (the `ubuntu-latest` build toolchain) and **OpenSSL 3** (`libssl.so.3`). They run only on a distribution whose system glibc is **2.39 or newer**. On an older system you will see errors such as:
+The prebuilt Linux binaries are dynamically linked against glibc and **OpenSSL 3** (`libssl.so.3`). Since 1.5.0 they are built on Ubuntu 22.04 and run on a distribution whose system glibc is **2.35 or newer**; 1.4.1 and earlier needed 2.39. On an older system you will see errors such as:
 
 ```
 microclaw: error while loading shared libraries: libssl.so.3: cannot open shared object file
-microclaw: /lib64/libc.so.6: version `GLIBC_2.39' not found (required by microclaw)
+microclaw: /lib64/libc.so.6: version `GLIBC_2.35' not found (required by microclaw)
 ```
 
-| Distribution                 | glibc       | Status      |
-| ---------------------------- | ----------- | ----------- |
-| Ubuntu 24.04 LTS+            | 2.39        | ✅ works      |
-| Debian 13 (trixie)+         | 2.41        | ✅ works      |
-| AlmaLinux / Rocky / RHEL 10+ | 2.39        | ✅ works      |
-| Fedora 40+                  | 2.39        | ✅ works      |
-| Debian 12 (bookworm)        | 2.36        | ❌ too old    |
-| AlmaLinux / RHEL 8–9        | 2.28–2.34   | ❌ too old    |
-| Ubuntu 22.04 / 20.04        | 2.35 / 2.31 | ❌ too old    |
+| Distribution                 | glibc       | Status                  |
+| ---------------------------- | ----------- | ----------------------- |
+| Ubuntu 22.04 LTS / 24.04 LTS | 2.35 / 2.39 | ✅ works                 |
+| Debian 12 (bookworm)         | 2.36        | ✅ works (since 1.5.0)   |
+| Debian 13 (trixie)+          | 2.41        | ✅ works                 |
+| AlmaLinux / Rocky / RHEL 10+ | 2.39        | ✅ works                 |
+| Fedora 40+                   | 2.39        | ✅ works                 |
+| AlmaLinux / RHEL 8–9         | 2.28–2.34   | ❌ too old               |
+| Ubuntu 20.04                 | 2.31        | ❌ too old               |
+
+Each release is installed on fresh Debian 12, Debian 13 and Ubuntu 24.04 machines by the `Install Smoke` workflow.
 
 Check your version with `ldd --version`. If you only hit the `libssl.so.3` error (glibc is new enough), just install the OpenSSL 3 runtime — `dnf install openssl3-libs` on RHEL-family, `apt install libssl3` on Debian/Ubuntu.
 
-If glibc is too old, either run on a supported release (Ubuntu 24.04 / AlmaLinux 10), use a newer container base image, or [build from source](#build-from-source). A static build via the `x86_64-unknown-linux-musl` target removes both the glibc and OpenSSL system dependencies.
+If glibc is too old, either run on a supported release (Ubuntu 22.04+, Debian 12+, AlmaLinux 10), use a newer container base image, or [build from source](#build-from-source).
 
 ## One-line installer (recommended)
 
@@ -40,8 +42,13 @@ If glibc is too old, either run on a supported release (Ubuntu 24.04 / AlmaLinux
 curl -fsSL https://microclaw.org/install.sh | bash
 ```
 
-The installer only installs prebuilt GitHub release binaries.
+The installer only installs prebuilt GitHub release binaries (macOS and Linux, x86_64 and arm64).
 It does not fall back to Homebrew or Cargo automatically.
+
+- Install directory: `/usr/local/bin` when it is writable, otherwise `~/.local/bin`. Set `MICROCLAW_INSTALL_DIR` to choose another.
+- `MICROCLAW_VERSION=1.8.0` installs that release instead of the latest one.
+- On a first install the script runs `microclaw --version` once to confirm the binary starts, then tells you to run `microclaw setup`. Pass `--skip-run` (`curl ... | bash -s -- --skip-run`) to leave the check out.
+- `GITHUB_TOKEN` or `GH_TOKEN`, when set, is sent to the GitHub API. Use one when the script fails with `403` (GitHub's hourly limit for requests without a token).
 
 
 ## Windows (PowerShell)
@@ -54,7 +61,7 @@ iwr https://microclaw.org/install.ps1 -UseBasicParsing | iex
 
 What this script does:
 
-- Downloads the latest matching Windows release (`microclaw.exe`)
+- Downloads the latest Windows release (`microclaw.exe`, x86_64)
 - Installs into `%USERPROFILE%\.local\bin` by default
 - Adds install dir to your **user PATH** if missing
 
@@ -85,16 +92,22 @@ Unified check output format across macOS/Linux/Windows:
 
 ```text
 [✅ PASS] <title> (<check_id>) <detail>
+[🌿 MISS] <title> (optional, <check_id>) <detail>
 [⚠️ WARN] <title> (<check_id>) <detail>
 [❌ FAIL] <title> (<check_id>) <detail>
-Summary: pass=<n> warn=<n> fail=<n>
+Summary: pass=<n> miss=<n> warn=<n> fail=<n>
 ```
+
+`MISS` marks an optional dependency that is not installed. `doctor` exits with code 2 when a check fails.
 
 `doctor` checks:
 
+- The config file, the enabled channels, the data directories and the memory store
+- The model credentials (`microclaw doctor --online` also sends one live request)
+- The shell sandbox that is active
 - PATH/install dir visibility
 - Shell runtime (`bash/sh` or `pwsh/powershell`)
-- Node.js + npm + `agent-browser`
+- `agent-browser` (optional)
 - PowerShell execution policy (Windows)
 - MCP dependency commands from `~/.microclaw/mcp.json` and `~/.microclaw/mcp.d/*.json` (or your configured `data_dir`)
 
@@ -120,7 +133,7 @@ Use this triage path when running in native Windows terminals (PowerShell / CMD,
    - restart terminal
 3. If `powershell.policy` is `FAIL` (`Restricted`):
    - `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
-4. If `deps.node` / `deps.npm` / `deps.agent_browser` is `WARN`:
+4. If `deps.agent_browser` is `MISS` and you want the `browser` tool:
    - install Node.js LTS
    - run `npm install -g agent-browser` and `agent-browser install`
 5. If any `mcp.<name>.command` is `FAIL`:
@@ -214,13 +227,15 @@ Copy the binary somewhere on your PATH:
 cp target/release/microclaw /usr/local/bin/
 ```
 
-The default build includes every channel and MCP. See [Configuration](./configuration) for the optional features.
+The build needs Rust 1.93+ and Node.js 22+ with npm: it also compiles the Web console, which is embedded in the binary.
+
+The default build includes every channel (Telegram, Discord, Slack, webhook, Web). Each native channel is a cargo feature, so a build can leave some out, for example `cargo build --release --no-default-features --features embedded-web-ui,channel-telegram`.
 
 ## Run from source (dev)
 
 Runtime boot behavior:
 - starts scheduler
-- starts configured adapters (Telegram/Discord/Slack/Feishu/webhook/Web)
+- starts configured adapters (Telegram/Discord/Slack/webhook/Web)
 - can run without Telegram when other channels are enabled
 
 ```sh
@@ -237,7 +252,8 @@ microclaw setup
 
 Or manually create `microclaw.config.yaml`:
 
-```
+```yaml
+version: 1
 llm_provider: "anthropic"
 api_key: "..."
 model: "claude-sonnet-4-5-20250929"
@@ -267,17 +283,14 @@ channels:
 #   slack:
 #     accounts:
 #       main: { bot_token: "...", app_token: "..." }
-#   feishu:
-#     accounts:
-#       main: { app_id: "...", app_secret: "..." }
 web_enabled: true
 ```
 
 Use `microclaw help` (or `cargo run -- help`) for CLI usage.
 
-For full Telegram / Discord / Slack / Feishu / webhook onboarding (token provisioning, connection setup, verification), see [Channel Setup](./channel-setup).
+For full Telegram / Discord / Slack / webhook onboarding (token provisioning, connection setup, verification), see [Channel Setup](./channel-setup).
 
-The interactive setup wizard supports provider/model selection (including `ollama`) and uses sensible defaults with Enter-to-confirm prompts.
+`microclaw setup` asks for the model and the chat app one question at a time, checks each answer, and can be run again to change one of them. See [Setup](./setup).
 
 ## Gateway persistent service
 
@@ -298,8 +311,9 @@ microclaw gateway uninstall
 Platform behavior:
 - macOS: `launchd` user agent
 - Linux: `systemd --user` unit
-- Logs: gateway service stdout/stderr in `~/.microclaw/runtime/logs/` as `microclaw-gateway.log` and `microclaw-gateway.error.log`
-- Retention: files older than 30 days are auto-deleted
+- Windows: a Windows service
+- Logs: under `~/.microclaw/runtime/logs/` (or your `data_dir`): hourly `microclaw-<date>-<hour>.log` files, plus the service's stdout/stderr as `microclaw-gateway.log` and `microclaw-gateway.error.log`
+- Retention: hourly log files older than 30 days are deleted
 
 ## Optional: browser automation
 
@@ -331,7 +345,7 @@ iwr https://microclaw.org/uninstall.ps1 -UseBasicParsing | iex
 Windows PATH cleanup (optional):
 
 ```powershell
-iwr https://microclaw.org/uninstall.ps1 -UseBasicParsing | iex -CleanPath
+& ([scriptblock]::Create((iwr https://microclaw.org/uninstall.ps1 -UseBasicParsing).Content)) -CleanPath
 ```
 
 If installed via Homebrew:
@@ -341,7 +355,9 @@ brew uninstall microclaw
 brew untap microclaw/tap
 ```
 
-Optional cleanup (remove local runtime data):
+The uninstall scripts remove only the binary. If you installed the background service, run `microclaw gateway uninstall` first.
+
+Optional cleanup. The first line removes runtime data (database, sessions, logs); the second removes the whole default data folder, including the working directory, skills and backups:
 
 ```sh
 rm -rf ~/.microclaw/runtime

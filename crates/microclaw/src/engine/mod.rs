@@ -44,6 +44,10 @@ pub mod acp_subagent;
 pub mod acp_subagent;
 pub mod affect;
 pub mod agent_engine;
+pub mod agent_runs;
+#[cfg(all(test, feature = "acp"))]
+mod agent_runs_e2e_tests;
+pub mod agent_workspace;
 pub mod alerts;
 pub mod approval_broker;
 pub mod budget;
@@ -62,10 +66,13 @@ pub mod dreaming;
 pub mod embedder;
 pub mod embedding;
 pub mod expression;
+pub mod external_approvals;
 pub mod headless;
 pub mod hooks;
 pub mod http_client;
+pub mod identity_link;
 pub mod inner_life;
+pub mod lang;
 pub mod learning_foundry;
 pub mod llm;
 pub mod mcp;
@@ -76,11 +83,14 @@ mod memory_scoping_tests;
 pub mod memory_service;
 pub mod messages;
 pub mod mood;
+pub mod onboarding;
 pub mod persona;
 pub mod plugins;
 pub mod proactive;
+pub mod process_tree;
 pub mod prompt_cache;
 pub mod relationship;
+pub mod roles;
 pub mod run_control;
 pub mod safety;
 pub mod schedule_lifecycle;
@@ -102,7 +112,6 @@ pub mod turn_recovery;
 pub mod turn_scope;
 pub mod voice;
 
-pub mod channels;
 pub mod runtime;
 
 pub mod error {

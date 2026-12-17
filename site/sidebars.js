@@ -22,6 +22,7 @@ const sidebars = {
       items: [
         'overview',
         'quickstart',
+        'setup',
         'installation',
         {
           type: 'category',
@@ -31,7 +32,6 @@ const sidebars = {
             'channel-setup-telegram',
             'channel-setup-discord',
             'channel-setup-slack',
-            'channel-setup-feishu-lark',
             'channel-setup-webhook',
             'generated-channel-capabilities',
           ],
@@ -49,18 +49,20 @@ const sidebars = {
         'sdk-quickstart',
         'sdk-concepts',
         'sdk-tools',
+        'sdk-governed-agent',
         'sdk-sessions',
         'sdk-workspace',
         'sdk-skills',
         'sdk-delegation',
         'sdk-workers',
         'sdk-features',
+        'sdk-vs-zeroclaw',
       ],
     },
     {
       type: 'category',
       label: 'Usage',
-      items: ['usage', 'usage-and-budgets', 'upgrade-1.0', 'commands', 'plugins', 'web-operator-api', 'http-hook-trigger', 'skills', 'learning-foundry', 'tools', 'memory', 'persona', 'inner-life', 'scheduler'],
+      items: ['usage', 'usage-and-budgets', 'upgrade-1.0', 'commands', 'plugins', 'web-operator-api', 'http-hook-trigger', 'skills', 'learning-foundry', 'tools', 'memory', 'identity-link', 'persona', 'roles', 'inner-life', 'scheduler'],
     },
     {
       type: 'category',

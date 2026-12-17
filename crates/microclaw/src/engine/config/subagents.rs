@@ -1,15 +1,15 @@
 use super::*;
 
 pub(crate) fn default_subagent_max_concurrent() -> usize {
-    4
+    8
 }
 
 pub(crate) fn default_subagent_max_active_per_chat() -> usize {
-    5
+    8
 }
 
-pub(crate) fn default_subagent_run_timeout_secs() -> u64 {
-    900
+pub(crate) fn default_subagent_stall_timeout_secs() -> u64 {
+    600
 }
 
 pub(crate) fn default_subagent_announce() -> bool {
@@ -25,11 +25,7 @@ pub(crate) fn default_subagent_progress_min_interval_secs() -> u64 {
 }
 
 pub(crate) fn default_subagent_max_spawn_depth() -> usize {
-    1
-}
-
-pub(crate) fn default_subagent_max_children_per_run() -> usize {
-    5
+    2
 }
 
 pub(crate) fn default_subagent_thread_bound_routing_enabled() -> bool {
@@ -40,16 +36,8 @@ pub(crate) fn default_subagent_announce_relay_interval_secs() -> u64 {
     15
 }
 
-pub(crate) fn default_subagent_max_tokens_per_run() -> i64 {
-    400_000
-}
-
-pub(crate) fn default_subagent_orchestrate_max_workers() -> usize {
-    5
-}
-
 pub(crate) fn default_subagent_acp_auto_approve() -> bool {
-    true
+    false
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +52,41 @@ pub struct SubagentAcpTargetConfig {
     pub env: HashMap<String, String>,
     #[serde(default = "default_subagent_acp_auto_approve")]
     pub auto_approve: bool,
+    /// Run the agent under the OS sandbox (`sandbox.*` policy, network
+    /// allowed). Off by default: coding agents bring their own sandbox and
+    /// nesting two often breaks them.
+    #[serde(default)]
+    pub sandbox: bool,
+    /// The agent's own permission mode, by the id the agent reports
+    /// (Claude Code: `default`, `acceptEdits`, `plan`, `auto`,
+    /// `bypassPermissions`; Codex: `read-only`, `auto`, `full-access`). Set
+    /// on every new session with ACP `session/set_mode`; a run does not
+    /// start when the agent does not offer the mode. Unset: the agent's own
+    /// starting mode.
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    /// The mode for read-only (review) runs. Defaults to `permission_mode`.
+    /// In a read-only run every permission request is refused without
+    /// asking the chat.
+    #[serde(default)]
+    pub read_only_mode: Option<String>,
+    /// A git repository this agent works on. When set, every run gets its
+    /// own worktree (under `<data_dir>/worktrees/`) on its own branch
+    /// `microclaw/<run>`; the repository's checkout is not touched until
+    /// the branch is merged.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Shell command run in the integration worktree after each merged
+    /// branch (`/agents merge`); a non-zero exit takes that merge back out.
+    #[serde(default)]
+    pub test_command: Option<String>,
+    /// Time limit for `test_command`, seconds. Default: 1800.
+    #[serde(default = "default_subagent_acp_test_timeout_secs")]
+    pub test_timeout_secs: u64,
+}
+
+fn default_subagent_acp_test_timeout_secs() -> u64 {
+    1800
 }
 
 impl Default for SubagentAcpTargetConfig {
@@ -74,6 +97,12 @@ impl Default for SubagentAcpTargetConfig {
             args: Vec::new(),
             env: HashMap::new(),
             auto_approve: default_subagent_acp_auto_approve(),
+            sandbox: false,
+            permission_mode: None,
+            read_only_mode: None,
+            repo: None,
+            test_command: None,
+            test_timeout_secs: default_subagent_acp_test_timeout_secs(),
         }
     }
 }
@@ -121,6 +150,12 @@ pub struct ResolvedSubagentAcpTargetConfig {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub auto_approve: bool,
+    pub sandbox: bool,
+    pub permission_mode: Option<String>,
+    pub read_only_mode: Option<String>,
+    pub repo: Option<String>,
+    pub test_command: Option<String>,
+    pub test_timeout_secs: u64,
 }
 
 impl ResolvedSubagentAcpTargetConfig {
@@ -134,6 +169,8 @@ impl ResolvedSubagentAcpTargetConfig {
                     args: self.args.clone(),
                     env: self.env.clone(),
                     auto_approve: self.auto_approve,
+                    sandbox: self.sandbox,
+                    ..SubagentAcpTargetConfig::default()
                 }
                 .command_label()
             )
@@ -144,13 +181,15 @@ impl ResolvedSubagentAcpTargetConfig {
                 args: self.args.clone(),
                 env: self.env.clone(),
                 auto_approve: self.auto_approve,
+                sandbox: self.sandbox,
+                ..SubagentAcpTargetConfig::default()
             }
             .command_label()
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubagentAcpConfig {
     #[serde(flatten)]
     pub default_target: SubagentAcpTargetConfig,
@@ -158,6 +197,32 @@ pub struct SubagentAcpConfig {
     pub default_target_name: Option<String>,
     #[serde(default)]
     pub targets: HashMap<String, SubagentAcpTargetConfig>,
+    /// When a run on a target with a `repo` ends with changes, post its
+    /// branch, change count and diff (cut to `diff_max_lines`) to the chat.
+    /// Default: true.
+    #[serde(default = "default_true_flag")]
+    pub diff_in_chat: bool,
+    /// After a restart, continue external-agent runs that were cut off, in
+    /// their saved session and worktree. Off: they are reported as
+    /// interrupted and their work so far stays on the branch. Default: true.
+    #[serde(default = "default_true_flag")]
+    pub resume_after_restart: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+impl Default for SubagentAcpConfig {
+    fn default() -> Self {
+        Self {
+            default_target: SubagentAcpTargetConfig::default(),
+            default_target_name: None,
+            targets: HashMap::new(),
+            diff_in_chat: true,
+            resume_after_restart: true,
+        }
+    }
 }
 
 impl SubagentAcpConfig {
@@ -202,6 +267,12 @@ impl SubagentAcpConfig {
                 args: self.default_target.args.clone(),
                 env: self.default_target.env.clone(),
                 auto_approve: self.default_target.auto_approve,
+                sandbox: self.default_target.sandbox,
+                permission_mode: self.default_target.permission_mode.clone(),
+                read_only_mode: self.default_target.read_only_mode.clone(),
+                repo: self.default_target.repo.clone(),
+                test_command: self.default_target.test_command.clone(),
+                test_timeout_secs: self.default_target.test_timeout_secs,
             });
         }
 
@@ -249,6 +320,12 @@ impl SubagentAcpConfig {
             args: target.args.clone(),
             env: target.env.clone(),
             auto_approve: target.auto_approve,
+            sandbox: target.sandbox,
+            permission_mode: target.permission_mode.clone(),
+            read_only_mode: target.read_only_mode.clone(),
+            repo: target.repo.clone(),
+            test_command: target.test_command.clone(),
+            test_timeout_secs: target.test_timeout_secs,
         })
     }
 }
@@ -259,8 +336,12 @@ pub struct SubagentConfig {
     pub max_concurrent: usize,
     #[serde(default = "default_subagent_max_active_per_chat")]
     pub max_active_per_chat: usize,
-    #[serde(default = "default_subagent_run_timeout_secs")]
-    pub run_timeout_secs: u64,
+    /// A run with no model reply and no finished tool call for this long is
+    /// stalled: an alert goes out, and after twice this long the run is
+    /// cancelled. 0 disables the check. There is no limit on steps, tokens or
+    /// total time. Default: 600.
+    #[serde(default = "default_subagent_stall_timeout_secs")]
+    pub stall_timeout_secs: u64,
     #[serde(default = "default_subagent_announce")]
     pub announce_to_chat: bool,
     /// When a top-level run ends, hand its result to the chat's main agent
@@ -276,16 +357,10 @@ pub struct SubagentConfig {
     pub progress_min_interval_secs: u64,
     #[serde(default = "default_subagent_max_spawn_depth")]
     pub max_spawn_depth: usize,
-    #[serde(default = "default_subagent_max_children_per_run")]
-    pub max_children_per_run: usize,
     #[serde(default = "default_subagent_thread_bound_routing_enabled")]
     pub thread_bound_routing_enabled: bool,
     #[serde(default = "default_subagent_announce_relay_interval_secs")]
     pub announce_relay_interval_secs: u64,
-    #[serde(default = "default_subagent_max_tokens_per_run")]
-    pub max_tokens_per_run: i64,
-    #[serde(default = "default_subagent_orchestrate_max_workers")]
-    pub orchestrate_max_workers: usize,
     #[serde(default)]
     pub acp: SubagentAcpConfig,
     #[serde(default)]
@@ -297,18 +372,15 @@ impl Default for SubagentConfig {
         Self {
             max_concurrent: default_subagent_max_concurrent(),
             max_active_per_chat: default_subagent_max_active_per_chat(),
-            run_timeout_secs: default_subagent_run_timeout_secs(),
+            stall_timeout_secs: default_subagent_stall_timeout_secs(),
             announce_to_chat: default_subagent_announce(),
             report_to_parent: default_subagent_report_to_parent(),
             fan_in_summary: false,
             progress_reports: false,
             progress_min_interval_secs: default_subagent_progress_min_interval_secs(),
             max_spawn_depth: default_subagent_max_spawn_depth(),
-            max_children_per_run: default_subagent_max_children_per_run(),
             thread_bound_routing_enabled: default_subagent_thread_bound_routing_enabled(),
             announce_relay_interval_secs: default_subagent_announce_relay_interval_secs(),
-            max_tokens_per_run: default_subagent_max_tokens_per_run(),
-            orchestrate_max_workers: default_subagent_orchestrate_max_workers(),
             acp: SubagentAcpConfig::default(),
             standup: SubagentStandupConfig::default(),
         }
@@ -355,6 +427,8 @@ mod tests {
                 args: vec!["--dangerously-skip-permissions".into()],
                 env: HashMap::new(),
                 auto_approve: false,
+                sandbox: false,
+                ..Default::default()
             },
         );
         acp.normalize();

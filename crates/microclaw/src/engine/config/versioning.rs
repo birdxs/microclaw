@@ -75,7 +75,7 @@ impl ConfigKeyIssue {
     }
 }
 
-/// A key that existed in 0.31.0 and is gone in 1.0.
+/// A key that existed in an earlier release and is gone now.
 pub struct RemovedKey {
     /// Dotted path; a `*` segment matches any one key.
     pub path: &'static str,
@@ -85,8 +85,8 @@ pub struct RemovedKey {
     pub auto_fixable: bool,
 }
 
-/// Every 0.31.0 config key removed or renamed in 1.0. The upgrade guide lists
-/// the same keys; `upgrade --dry-run` reports them from this table.
+/// Every config key removed or renamed since 0.31.0 (1.0, and the legacy
+/// proactive loops in 1.3). The upgrade guide lists the same keys; `upgrade --dry-run` reports them from this table.
 pub const REMOVED_KEYS: &[RemovedKey] = &[
     RemovedKey {
         path: "timezone",
@@ -108,6 +108,49 @@ pub const REMOVED_KEYS: &[RemovedKey] = &[
         replacement: None,
         fix: "removed (ignored since operator passwords were introduced); delete the line, set a \
               password with `microclaw web password <new>` and create API keys for scripts",
+        auto_fixable: true,
+    },
+    RemovedKey {
+        path: "interjection",
+        replacement: None,
+        fix: "removed in 1.3 (the 1.2 proactive loop replaces it): delete the section and set \
+              `proactive.enabled: true` and `proactive.group_interjection: true` instead",
+        auto_fixable: false,
+    },
+    RemovedKey {
+        path: "idle_checkin",
+        replacement: None,
+        fix: "removed in 1.3 (the 1.2 proactive loop replaces it): delete the section and set \
+              `proactive.enabled: true` and `proactive.idle_checkin_hours: <hours>` instead",
+        auto_fixable: false,
+    },
+    RemovedKey {
+        path: "subagents.run_timeout_secs",
+        replacement: None,
+        fix: "removed in 1.4: sub-agent runs have no wall-clock limit; delete the line \
+              (`subagents.stall_timeout_secs`, default 600, alerts on and stops runs that make \
+              no progress)",
+        auto_fixable: true,
+    },
+    RemovedKey {
+        path: "subagents.max_tokens_per_run",
+        replacement: None,
+        fix: "removed in 1.4: sub-agent runs have no default token cap; delete the line (the \
+              watchdog `alerts.*` reports fast token burn; `budgets.*` set hard limits)",
+        auto_fixable: true,
+    },
+    RemovedKey {
+        path: "subagents.max_children_per_run",
+        replacement: None,
+        fix: "removed in 1.4: delete the line; `subagents.max_active_per_chat` bounds active \
+              runs per chat",
+        auto_fixable: true,
+    },
+    RemovedKey {
+        path: "subagents.orchestrate_max_workers",
+        replacement: None,
+        fix: "removed in 1.4: delete the line; `subagents.max_active_per_chat` bounds the \
+              workers of one `subagents_orchestrate` call",
         auto_fixable: true,
     },
 ];
@@ -511,6 +554,34 @@ mod tests {
             "{}",
             found[0].fix
         );
+    }
+
+    #[test]
+    fn legacy_proactive_loops_are_removed_keys() {
+        let found = issues("interjection:\n  enabled: true\nidle_checkin:\n  enabled: true\n");
+        assert_eq!(found.len(), 2, "{found:?}");
+        for issue in &found {
+            assert_eq!(issue.kind, ConfigKeyIssueKind::Removed);
+            assert!(!issue.auto_fixable);
+            assert!(
+                issue.fix.contains("proactive.enabled: true"),
+                "{}",
+                issue.fix
+            );
+        }
+    }
+
+    #[test]
+    fn removed_subagent_caps_are_load_errors() {
+        let found = issues(
+            "subagents:\n  run_timeout_secs: 900\n  max_tokens_per_run: 1\n  max_children_per_run: 2\n  orchestrate_max_workers: 3\n",
+        );
+        assert_eq!(found.len(), 4, "{found:?}");
+        for issue in &found {
+            assert_eq!(issue.kind, ConfigKeyIssueKind::Removed);
+            assert!(issue.auto_fixable);
+            assert!(issue.fix.contains("removed in 1.4"), "{}", issue.fix);
+        }
     }
 
     #[test]

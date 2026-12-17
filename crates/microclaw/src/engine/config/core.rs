@@ -56,12 +56,14 @@ pub(crate) fn detect_system_timezone() -> String {
 }
 
 /// Language for user-facing runtime messages (refusals, approval prompts,
-/// recovery notices). `en` preserves historical output; approval reply
-/// keywords are recognized in both languages regardless.
+/// recovery notices). `auto` (default) follows each chat: Chinese when the
+/// people in it write Chinese, English otherwise. Approval reply keywords
+/// are recognized in both languages regardless.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UserMessageLanguage {
     #[default]
+    Auto,
     En,
     Zh,
     Bilingual,
@@ -113,6 +115,9 @@ pub struct Config {
     pub llm_user_agent: String,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// Most model calls in one turn. 0 (the default) = no limit: a turn runs
+    /// until the work is done; the watchdog (`alerts.*`) reports runaway loops
+    /// and token burn instead.
     #[serde(default = "default_max_tool_iterations")]
     pub max_tool_iterations: usize,
     #[serde(default = "default_compaction_timeout_secs")]
@@ -360,8 +365,6 @@ pub struct Config {
     #[serde(default)]
     pub subagents: SubagentConfig,
     #[serde(default)]
-    pub idle_checkin: IdleCheckinConfig,
-    #[serde(default)]
     pub heartbeat: HeartbeatConfig,
     #[serde(default)]
     pub token_budget: TokenBudgetConfig,
@@ -383,6 +386,9 @@ pub struct Config {
     pub tool_audit: ToolAuditConfig,
     #[serde(default)]
     pub alerts: AlertsConfig,
+    /// Where long-term memory lives (`memory.backend: sqlite | postgres`).
+    #[serde(default)]
+    pub memory: MemoryStoreConfig,
     #[serde(default)]
     pub trust_report: TrustReportConfig,
     /// Language for user-facing refusals/approval prompts/notices.
@@ -390,8 +396,6 @@ pub struct Config {
     pub user_message_language: UserMessageLanguage,
     #[serde(default)]
     pub sleep_time: SleepTimeConfig,
-    #[serde(default)]
-    pub interjection: InterjectionConfig,
     /// Persona layer: expression variation, the bot's own mood, rapport memories.
     #[serde(default)]
     pub persona: PersonaConfig,
@@ -539,7 +543,7 @@ pub struct Config {
     /// are screened like `web_fetch` URLs, cloud metadata hosts always.
     #[serde(default)]
     pub browser_allow_private_network: bool,
-    /// Pluggable web-search backend (duckduckgo | searxng | brave | tavily | keenable | specstream).
+    /// Pluggable web-search backend (duckduckgo | searxng | brave | tavily | keenable | specstream | aimlapi).
     /// Defaults to DuckDuckGo, preserving historical behavior.
     #[serde(default)]
     pub web_search: SearchProviderConfig,
@@ -1122,7 +1126,7 @@ impl Config {
             llm_base_url: None,
             llm_user_agent: default_llm_user_agent(),
             max_tokens: 8192,
-            max_tool_iterations: 100,
+            max_tool_iterations: default_max_tool_iterations(),
             compaction_timeout_secs: 180,
             llm_connect_timeout_secs: default_llm_connect_timeout_secs(),
             llm_stream_idle_timeout_secs: default_llm_stream_idle_timeout_secs(),
@@ -1210,14 +1214,13 @@ impl Config {
             allow_group_slash_without_mention: false,
             show_thinking: false,
             subagents: SubagentConfig::default(),
-            idle_checkin: IdleCheckinConfig::default(),
             heartbeat: HeartbeatConfig::default(),
             token_budget: TokenBudgetConfig::default(),
             alerts: AlertsConfig::default(),
+            memory: MemoryStoreConfig::default(),
             trust_report: TrustReportConfig::default(),
             user_message_language: UserMessageLanguage::default(),
             sleep_time: SleepTimeConfig::default(),
-            interjection: InterjectionConfig::default(),
             persona: PersonaConfig::default(),
             safety: SafetyConfig::default(),
             dreaming: DreamingConfig::default(),
@@ -1436,7 +1439,6 @@ impl Config {
                     || self.channels.contains_key("discord"),
             ),
             ("slack", self.channels.contains_key("slack")),
-            ("feishu", self.channels.contains_key("feishu")),
             ("webhook", self.channels.contains_key("webhook")),
             ("web", self.web_enabled || self.channels.contains_key("web")),
         ];
@@ -1544,6 +1546,7 @@ impl Config {
     /// needs at least one delivery channel. An embedding host does not.
     fn normalize_and_validate(&mut self, require_channel: bool) -> Result<(), MicroClawError> {
         self.llm_provider = self.llm_provider.trim().to_lowercase();
+        self.memory.validate().map_err(MicroClawError::Config)?;
 
         self.dreaming.max_archive_ratio = if self.dreaming.max_archive_ratio.is_finite() {
             self.dreaming.max_archive_ratio.clamp(0.0, 0.5)
@@ -1813,15 +1816,8 @@ Use operator password + API keys for Web auth."
         if self.subagents.max_active_per_chat == 0 {
             self.subagents.max_active_per_chat = default_subagent_max_active_per_chat();
         }
-        if self.subagents.run_timeout_secs == 0 {
-            self.subagents.run_timeout_secs = default_subagent_run_timeout_secs();
-        }
         if self.subagents.max_spawn_depth == 0 {
             self.subagents.max_spawn_depth = default_subagent_max_spawn_depth();
-        }
-        self.subagents.max_spawn_depth = self.subagents.max_spawn_depth.min(5);
-        if self.subagents.max_children_per_run == 0 {
-            self.subagents.max_children_per_run = default_subagent_max_children_per_run();
         }
         if self.subagents.announce_relay_interval_secs == 0 {
             self.subagents.announce_relay_interval_secs =
@@ -1829,16 +1825,6 @@ Use operator password + API keys for Web auth."
         }
         self.subagents.announce_relay_interval_secs =
             self.subagents.announce_relay_interval_secs.clamp(1, 300);
-        if self.subagents.max_tokens_per_run <= 0 {
-            self.subagents.max_tokens_per_run = default_subagent_max_tokens_per_run();
-        }
-        self.subagents.max_tokens_per_run =
-            self.subagents.max_tokens_per_run.clamp(2_000, 2_000_000);
-        if self.subagents.orchestrate_max_workers == 0 {
-            self.subagents.orchestrate_max_workers = default_subagent_orchestrate_max_workers();
-        }
-        self.subagents.orchestrate_max_workers =
-            self.subagents.orchestrate_max_workers.clamp(1, 12);
         self.subagents.acp.normalize();
         self.tool_timeout_overrides = self
             .tool_timeout_overrides
@@ -2281,8 +2267,13 @@ Use operator password + API keys for Web auth."
         if let Some(timeout_secs) = self.tool_timeout_overrides.get(&normalized) {
             return *timeout_secs;
         }
-        if self.default_tool_timeout_secs == 0 {
-            fallback
+        // A `default_tool_timeout_secs` the operator changed applies to every
+        // tool. Left at the stock value, a tool that needs longer (bash,
+        // image and audio tools) keeps its own built-in timeout; no tool
+        // gets less than the stock value.
+        let stock = default_tool_timeout_secs();
+        if self.default_tool_timeout_secs == 0 || self.default_tool_timeout_secs == stock {
+            fallback.max(stock)
         } else {
             self.default_tool_timeout_secs
         }
@@ -2905,10 +2896,10 @@ voice_transcription_command: "whisper-mlx --file {file}"
     }
 
     #[test]
-    fn test_config_sandbox_defaults_to_off() {
+    fn test_config_sandbox_defaults_to_auto() {
         let yaml = "telegram_bot_token: tok\nbot_username: bot\napi_key: key\n";
         let config: Config = serde_yaml::from_str(yaml).unwrap();
-        assert!(matches!(config.sandbox.mode, SandboxMode::Off));
+        assert!(matches!(config.sandbox.mode, SandboxMode::Auto));
         assert!(matches!(config.sandbox.backend, SandboxBackend::Auto));
         assert!(config.sandbox.require_runtime);
         assert_eq!(config.sandbox.image, "ubuntu:25.10");

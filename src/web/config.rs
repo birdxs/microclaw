@@ -190,7 +190,6 @@ const CHANNEL_BOT_USERNAME_KEYS: &[(&str, &str)] = &[
     ("telegram_bot_username", "telegram"),
     ("discord_bot_username", "discord"),
     ("slack_bot_username", "slack"),
-    ("feishu_bot_username", "feishu"),
     ("web_bot_username", "web"),
 ];
 
@@ -297,12 +296,26 @@ pub(super) async fn api_config_self_check(
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let sandbox_runtime_available =
-        runtime_available_for_backend(state.app_state.config.sandbox.backend);
-    let sandbox_runtime_cli = selected_runtime_cli(state.app_state.config.sandbox.backend);
+    // The probes spawn processes (`docker info`, a test `bwrap` run): keep
+    // them off the async workers and never let them hold up the page.
+    let backend = state.app_state.config.sandbox.backend;
+    let (sandbox_runtime_available, sandbox_runtime_cli) = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        tokio::task::spawn_blocking(move || {
+            (
+                runtime_available_for_backend(backend),
+                selected_runtime_cli(backend),
+            )
+        }),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or((false, None));
     let sandbox_mode = match state.app_state.config.sandbox.mode {
         crate::config::SandboxMode::All => "all",
         crate::config::SandboxMode::Off => "off",
+        crate::config::SandboxMode::Auto => "auto",
     };
     let execution_policy_items = [
         "bash",
@@ -344,7 +357,7 @@ pub(super) async fn api_config_self_check(
             "has_entries": has_entries
         })
     });
-    let memory_backend_health = state.app_state.memory_backend.provider_health_snapshot();
+    let memory_backend_health = state.app_state.memory_backend.health();
 
     let open_channels = state.app_state.config.channels_without_operators();
     if !open_channels.is_empty() {
@@ -388,16 +401,21 @@ pub(super) async fn api_config_self_check(
             message: "Sandbox is disabled; bash tool executes on host by default.".to_string(),
         });
     } else if !sandbox_runtime_available {
+        let auto = state.app_state.config.sandbox.mode == crate::config::SandboxMode::Auto;
         warnings.push(ConfigWarning {
             code: "sandbox_runtime_unavailable",
-            severity: if state.app_state.config.sandbox.require_runtime {
+            severity: if !auto && state.app_state.config.sandbox.require_runtime {
                 "high"
             } else {
                 "medium"
             },
-            message:
-                "Sandbox is enabled but container runtime is unavailable; execution may fall back to host."
-                    .to_string(),
+            message: if auto {
+                "Sandbox mode is auto but no sandbox backend (bubblewrap, Seatbelt, Docker) is available here; shell commands run on the host."
+                    .to_string()
+            } else {
+                "Sandbox is enabled but no sandbox backend is available; execution may fall back to host."
+                    .to_string()
+            },
         });
     }
     if !state
@@ -494,6 +512,34 @@ pub(super) async fn api_config_self_check(
             .iter()
             .filter(|(_, target)| target.enabled)
         {
+            if target
+                .permission_mode
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+                && !target.auto_approve
+            {
+                warnings.push(ConfigWarning {
+                    code: "acp_target_permission_mode_unset",
+                    severity: "medium",
+                    message: format!(
+                        "ACP target '{name}' has no permission_mode: the agent keeps its own starting mode (Claude Code starts in `auto` and decides most writes itself), so the chat may never be asked. Set permission_mode (Claude Code: `default`; Codex: `read-only` or `auto`)."
+                    ),
+                });
+            }
+            if let Some(repo) = target.repo.as_deref().filter(|r| !r.trim().is_empty()) {
+                let path = std::path::PathBuf::from(shellexpand::tilde(repo.trim()).into_owned());
+                if microclaw::engine::agent_workspace::repo_root(&path).is_none() {
+                    warnings.push(ConfigWarning {
+                        code: "acp_target_repo_not_git",
+                        severity: "high",
+                        message: format!(
+                            "ACP target '{name}': repo '{repo}' is not a git repository; runs on this target will not start."
+                        ),
+                    });
+                }
+            }
             if !command_available(&target.command) {
                 warnings.push(ConfigWarning {
                     code: "acp_named_target_command_missing",
@@ -663,43 +709,20 @@ pub(super) async fn api_config_self_check(
             message: "Reflector is enabled but recorded 0 runs in the last 24h.".to_string(),
         });
     }
-    if memory_backend_health.external_provider_enabled
-        && memory_backend_health.startup_probe_ok == Some(false)
-    {
+    if !memory_backend_health.ok {
         warnings.push(ConfigWarning {
-            code: "memory_provider_startup_probe_failed",
+            code: "memory_store_unavailable",
             severity: "high",
             message: format!(
-                "External memory provider startup probe failed{}",
+                "Memory store ({}) is failing ({} in a row){}; new memories are queued and \
+                 recall is skipped until it is back.",
+                memory_backend_health.backend,
+                memory_backend_health.consecutive_failures,
                 memory_backend_health
-                    .startup_probe_message
+                    .last_error
                     .as_deref()
                     .map(|m| format!(": {m}"))
                     .unwrap_or_default()
-            ),
-        });
-    }
-    if memory_backend_health.consecutive_primary_failures >= 3 {
-        warnings.push(ConfigWarning {
-            code: "memory_provider_primary_failures_high",
-            severity: "high",
-            message: format!(
-                "External memory provider has {} consecutive primary failures; SQLite fallback is active.",
-                memory_backend_health.consecutive_primary_failures
-            ),
-        });
-    }
-    if memory_backend_health.total_fallbacks >= 5 {
-        warnings.push(ConfigWarning {
-            code: "memory_provider_fallbacks_detected",
-            severity: "medium",
-            message: format!(
-                "External memory provider has fallen back to SQLite {} times. Last reason: {}",
-                memory_backend_health.total_fallbacks,
-                memory_backend_health
-                    .last_fallback_reason
-                    .as_deref()
-                    .unwrap_or("unknown")
             ),
         });
     }
@@ -747,59 +770,30 @@ pub(super) async fn api_config_self_check(
         }
     }
 
+    // The exporter reads the top-level `observability` section.
     if let Some(obs) = state
         .app_state
         .config
-        .channels
-        .get("observability")
+        .observability
+        .as_ref()
         .and_then(|v| v.as_mapping())
     {
         let otlp_enabled = obs
             .get(serde_yaml::Value::String("otlp_enabled".to_string()))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if otlp_enabled {
-            let endpoint = obs
-                .get(serde_yaml::Value::String("otlp_endpoint".to_string()))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            if endpoint.is_empty() {
-                warnings.push(ConfigWarning {
-                    code: "otlp_enabled_without_endpoint",
-                    severity: "high",
-                    message: "OTLP export is enabled but otlp_endpoint is missing.".to_string(),
-                });
-            }
-            let queue_capacity = obs
-                .get(serde_yaml::Value::String("otlp_queue_capacity".to_string()))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(256);
-            if queue_capacity < 16 {
-                warnings.push(ConfigWarning {
-                    code: "otlp_queue_capacity_low",
-                    severity: "medium",
-                    message: format!(
-                        "otlp_queue_capacity={} may drop snapshots during burst traffic.",
-                        queue_capacity
-                    ),
-                });
-            }
-            let retry_attempts = obs
-                .get(serde_yaml::Value::String(
-                    "otlp_retry_max_attempts".to_string(),
-                ))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3);
-            if retry_attempts <= 1 {
-                warnings.push(ConfigWarning {
-                    code: "otlp_retry_attempts_too_low",
-                    severity: "medium",
-                    message:
-                        "otlp_retry_max_attempts <= 1 may drop data during short network blips."
-                            .to_string(),
-                });
-            }
+        let endpoint = obs
+            .get(serde_yaml::Value::String("otlp_endpoint".to_string()))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if otlp_enabled && endpoint.is_empty() {
+            warnings.push(ConfigWarning {
+                code: "otlp_enabled_without_endpoint",
+                severity: "high",
+                message: "OTLP export is enabled but observability.otlp_endpoint is missing."
+                    .to_string(),
+            });
         }
     }
 
@@ -1147,7 +1141,6 @@ fn build_config_update(
     set_channel_bot_username("telegram", body.telegram_bot_username.as_deref());
     set_channel_bot_username("discord", body.discord_bot_username.as_deref());
     set_channel_bot_username("slack", body.slack_bot_username.as_deref());
-    set_channel_bot_username("feishu", body.feishu_bot_username.as_deref());
     set_channel_bot_username("web", body.web_bot_username.as_deref());
 
     if let Some(channel_configs) = body.channel_configs {
@@ -1594,7 +1587,7 @@ channels:
                 "web_bot_username": "  ",
                 "channel_configs": {
                     "telegram": {"bot_token": "", "bot_username": " "},
-                    "feishu": {"app_id": ""}
+                    "slack": {"app_token": ""}
                 }
             }),
         );

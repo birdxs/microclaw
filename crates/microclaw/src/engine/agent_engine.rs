@@ -74,6 +74,13 @@ request: \"{{USER}}\". Before finishing, re-read the modified files and verify t
 complete and consistent (no leftover placeholders, no broken references, validation run if \
 cheap). Fix anything you find, then give your final answer. Draft reply was: {{RESULT}}";
 
+/// Appended to every self-recheck prompt (also a custom one): the draft is
+/// never shown, so the reply to the recheck has to be the whole answer.
+const SELF_RECHECK_REPLY_RULE: &str = "\n\nThe draft reply was not shown to the user. Your \
+reply to this message is the only answer they receive: write the complete final answer (what \
+you did and the result), including everything from the draft that still holds. Do not answer \
+with only \"verified\" or \"nothing to fix\".";
+
 /// System-prompt suffix injected while a chat is in plan mode (`/plan`).
 /// Explains the `<context_budget>` line the loop appends to each request.
 const CONTEXT_BUDGET_SYSTEM_NOTE: &str = "\n# Context budget\n\nMicroClaw appends one `<context_budget>…</context_budget>` line to the newest message of each request, sometimes right after tool results. It comes from MicroClaw itself and reports how much of the context window is in use; it is not tool output or user text, so use it to pace your reads and do not mention it.\n";
@@ -816,7 +823,7 @@ fn truncate_for_log(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn summarize_tool_uses_for_log(
+pub(crate) fn summarize_tool_uses_for_log(
     blocks: &[ResponseContentBlock],
     max_calls: usize,
     max_input_chars: usize,
@@ -845,7 +852,11 @@ fn summarize_tool_uses_for_log(
     truncate_for_log(&parts.join("; "), max_total_chars)
 }
 
-fn tool_use_fingerprint(blocks: &[ResponseContentBlock]) -> Option<String> {
+/// Identical tool-call rounds in a row that count as a stuck loop: the run
+/// stops and the watchdog raises a `looping` alert (main loop and sub-agents).
+pub(crate) const MAX_IDENTICAL_TOOL_USE_STREAK: usize = 6;
+
+pub(crate) fn tool_use_fingerprint(blocks: &[ResponseContentBlock]) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for block in blocks {
         if let ResponseContentBlock::ToolUse { name, input, .. } = block {
@@ -1341,7 +1352,7 @@ struct ToolOutcomeEvidence {
 }
 
 /// Prefix of the canned reply returned when the token budget refuses a turn.
-/// Proactive loops (heartbeat / idle check-in / interjection / scheduler)
+/// Proactive loops (heartbeat / proactive turns / scheduler)
 /// match on this to stay silent instead of delivering the refusal to chat.
 pub const TOKEN_BUDGET_REFUSAL_PREFIX: &str = "Daily token budget reached";
 
@@ -1636,16 +1647,69 @@ async fn wrap_reply_for_safety(
     reply
 }
 
-async fn notify_operator_of_crisis(state: &AppState, channel: &str, chat_id: i64) {
-    let Some(target) = state
+/// Where a crisis notice for `chat_id` goes: the fallback or first control
+/// chat, else an operator's own private chat with the bot on this channel;
+/// never the chat the crisis came from.
+async fn crisis_notice_target(state: &AppState, channel: &str, chat_id: i64) -> Option<i64> {
+    let configured = state
         .config
         .task_failure_fallback_chat_id
         .or_else(|| state.config.control_chat_ids.first().copied())
-        .filter(|id| *id != chat_id)
-    else {
+        .filter(|id| *id != chat_id);
+    // Else an operator's own private chat with the bot on this channel
+    // (1.2.5 live run: an operator was configured, but without a control
+    // chat the notice was dropped).
+    match configured {
+        Some(id) => Some(id),
+        None => {
+            let operators = state.config.operators_for(channel).unwrap_or_default();
+            let channel_owned = channel.to_string();
+            call_blocking(state.db.clone(), move |db| {
+                Ok::<_, crate::protocol::error::MicroClawError>(
+                    operators
+                        .iter()
+                        .filter_map(|op| db.find_chat_id(&channel_owned, op).ok().flatten())
+                        .find(|id| *id != chat_id),
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    }
+}
+
+/// Remember which provider/model answered in this chat; when it differs
+/// from the last one, the `## Model` line for this turn.
+async fn note_model_for_chat(
+    state: &AppState,
+    chat_id: i64,
+    provider: &str,
+    model: &str,
+) -> Option<String> {
+    let current = format!("{provider}/{model}");
+    let key = format!("last_model:{chat_id}");
+    let (key_read, now) = (key.clone(), current.clone());
+    let previous = call_blocking(state.db.clone(), move |db| {
+        let previous = db.get_runtime_meta(&key_read)?;
+        if previous.as_deref() != Some(now.as_str()) {
+            db.set_runtime_meta(&key_read, &now)?;
+        }
+        Ok::<_, crate::protocol::error::MicroClawError>(previous)
+    })
+    .await
+    .ok()
+    .flatten()?;
+    (previous != current)
+        .then(|| crate::engine::turn_context::model_change_line(&previous, &current))
+}
+
+async fn notify_operator_of_crisis(state: &AppState, channel: &str, chat_id: i64) {
+    let Some(target) = crisis_notice_target(state, channel, chat_id).await else {
         warn!(
             chat_id,
-            "safety: crisis signal, but no operator chat is configured"
+            "safety: crisis signal, but there is no operator chat to notify \
+             (set task_failure_fallback_chat_id or control_chat_ids, or have an operator message the bot privately)"
         );
         return;
     };
@@ -1742,7 +1806,12 @@ async fn process_with_agent_logic(
             return Ok(format!(
                 "{TOKEN_BUDGET_REFUSAL_PREFIX}{}",
                 crate::engine::messages::budget_refusal_body(
-                    state.config.user_message_language,
+                    crate::engine::messages::chat_language(
+                        &state.config,
+                        state.db.clone(),
+                        chat_id
+                    )
+                    .await,
                     used,
                     budget
                 )
@@ -2149,6 +2218,19 @@ async fn process_with_agent_logic(
     if let Some(voice) = crate::engine::persona::render_static_guidance(&persona) {
         system_prompt.push_str(&voice);
     }
+    if let Some(role) = crate::engine::roles::active_role(&state.config, chat_id) {
+        system_prompt.push_str(&role.prompt_section());
+    }
+    // A first-conversation setup left by `microclaw setup`: the owner's
+    // private chat gets the questions until the answers are saved.
+    if let Some(first_chat) = crate::engine::onboarding::prompt_section(
+        &state.config.data_dir,
+        context.chat_type,
+        crate::engine::turn_scope::actor_for(&state.config, context.caller_channel, chat_id)
+            .operator,
+    ) {
+        system_prompt.push_str(&first_chat);
+    }
     // Chat surfaces never get a bot that claims to be human; stable text, so
     // it stays in the cached prefix.
     let safety_chat = crate::engine::config::is_chat_channel(
@@ -2412,7 +2494,7 @@ async fn process_with_agent_logic(
         String::new()
     };
 
-    let turn_context = TurnContext {
+    let mut turn_context = TurnContext {
         query_scoped_memories: query_scoped_db_memory,
         ranked_skills,
         mood,
@@ -2423,6 +2505,7 @@ async fn process_with_agent_logic(
         expression: expression_line,
         rapport,
         safety: safety_signals.line().map(str::to_string),
+        model_change: None,
     };
     // The `<turn_context>` block is rendered and frozen into this turn's user
     // message once the history is final for the turn (after the pre-turn
@@ -2593,6 +2676,13 @@ async fn process_with_agent_logic(
     let (effective_profile, effective_model, _session_settings) =
         resolve_effective_provider_and_model(state, context.caller_channel, chat_id).await;
     metrics.model = effective_model.clone();
+    turn_context.model_change = note_model_for_chat(
+        state,
+        chat_id,
+        &effective_profile.provider,
+        &effective_model,
+    )
+    .await;
     let scoped_provider = if effective_profile.alias != state.config.llm_provider {
         Some(crate::engine::llm::create_provider(
             &build_provider_runtime_config(state, &effective_profile, &effective_model),
@@ -2687,7 +2777,6 @@ async fn process_with_agent_logic(
     let mut consecutive_send_message_calls: usize = 0;
     let mut last_tool_use_fingerprint: Option<String> = None;
     let mut repeated_tool_use_streak: usize = 0;
-    const MAX_IDENTICAL_TOOL_USE_STREAK: usize = 6;
     // Sliding history of the last N (tool_name, args_hash) keys, used by
     // the duplicate-call circuit breaker to short-circuit calls that have
     // already been issued too many times.
@@ -2757,7 +2846,12 @@ async fn process_with_agent_logic(
     let mut file_modifying_tool_used = false;
     let mut tools_used_this_turn: Vec<String> = Vec::new();
     let mut self_recheck_done = false;
-    for iteration in 0..state.config.max_tool_iterations {
+    // 0 = no step limit: the turn runs until the work is done.
+    let iteration_limit = match state.config.max_tool_iterations {
+        0 => usize::MAX,
+        limit => limit,
+    };
+    for iteration in 0..iteration_limit {
         // Budgets: stop at this iteration boundary once a limit is crossed
         // (every earlier tool call already has its result).
         if iteration > 0 {
@@ -3129,6 +3223,18 @@ async fn process_with_agent_logic(
                     tool_calls = %repeated_calls,
                     "Detected repeated identical tool_use turns; aborting loop"
                 );
+                crate::engine::alerts::raise(
+                    &state.config,
+                    state.db.clone(),
+                    Some(&state.channel_registry),
+                    crate::engine::alerts::Alert::looping(
+                        chat_id,
+                        None,
+                        repeated_tool_use_streak,
+                        &summarize_tool_uses_for_log(&response.content, 3, 120, 400),
+                    ),
+                )
+                .await;
                 let text = format!(
                     "I stopped because the model repeated the same tool calls {repeated_tool_use_streak} times in a row. Please rephrase your request or ask me to continue with a specific next step."
                 );
@@ -3291,9 +3397,15 @@ async fn process_with_agent_logic(
                         role: "assistant".into(),
                         content: MessageContent::Text(text.clone()),
                     });
+                    // The reply written above is replaced by the next one and
+                    // never reaches the chat: say so, or the model treats it
+                    // as read and answers only the new messages.
                     messages.push(Message {
                         role: "user".into(),
-                        content: MessageContent::Text(format_mid_turn_injection(&pending)),
+                        content: MessageContent::Text(format!(
+                            "{}\n{UNDELIVERED_REPLY_NOTE}",
+                            format_mid_turn_injection(&pending)
+                        )),
                     });
                     continue;
                 }
@@ -3318,7 +3430,8 @@ async fn process_with_agent_logic(
                     .unwrap_or_else(|| DEFAULT_SELF_RECHECK_PROMPT.to_string());
                 let recheck_prompt = template
                     .replace("{{USER}}", &truncate_for_log(&metrics.input_text, 800))
-                    .replace("{{RESULT}}", &truncate_for_log(&visible_text, 1200));
+                    .replace("{{RESULT}}", &truncate_for_log(&visible_text, 1200))
+                    + SELF_RECHECK_REPLY_RULE;
                 info!(chat_id, "Self-recheck: running post-edit quality pass");
                 messages.push(Message {
                     role: "assistant".into(),
@@ -3331,10 +3444,22 @@ async fn process_with_agent_logic(
                 continue;
             }
 
+            // A reply cut off at the output limit says so, to the person and
+            // (in the session) to the model that may be asked to continue.
+            let cut_off_note = if stop_reason == "max_tokens" && has_displayable_output {
+                let lang = crate::engine::lang::chat_language(state.db.clone(), chat_id).await;
+                Some(lang.pick(REPLY_CUT_OFF_NOTE_EN, REPLY_CUT_OFF_NOTE_ZH))
+            } else {
+                None
+            };
+
             // Add final assistant message and save session (keep full text including thinking)
             messages.push(Message {
                 role: "assistant".into(),
-                content: MessageContent::Text(text.clone()),
+                content: MessageContent::Text(match cut_off_note {
+                    Some(note) => format!("{text}\n\n{note}"),
+                    None => text.clone(),
+                }),
             });
             persist_session_with_skill_env_files(state, chat_id, &mut messages, &skill_env_files)
                 .await;
@@ -3356,7 +3481,10 @@ async fn process_with_agent_logic(
                         .to_string()
                 }
             } else {
-                display_text
+                match cut_off_note {
+                    Some(note) => format!("{display_text}\n\n{note}"),
+                    None => display_text,
+                }
             };
             // Plan mode: arm the approval marker so the next approving reply
             // executes the plan, and tell the user how to proceed.
@@ -3811,6 +3939,7 @@ async fn process_with_agent_logic(
 
             // Inject iteration budget warning if approaching the limit
             let max_iter = state.config.max_tool_iterations;
+            // `checked_div` below yields no warning when there is no limit (0).
             let current_iter = iteration + 1; // 1-based
             let budget_warning = (current_iter * 100).checked_div(max_iter).and_then(|pct| {
                 let remaining = max_iter.saturating_sub(current_iter);
@@ -3937,7 +4066,12 @@ async fn process_with_agent_logic(
                 )
                 .await;
                 let text = crate::engine::messages::approval_prompt(
-                    state.config.user_message_language,
+                    crate::engine::messages::chat_language(
+                        &state.config,
+                        state.db.clone(),
+                        chat_id,
+                    )
+                    .await,
                     &tool_name,
                     batch_ctx.waiting_approval_preview.as_deref(),
                     advisory.as_deref(),
@@ -3989,7 +4123,11 @@ async fn process_with_agent_logic(
     // Max iterations reached — cap session with an assistant message so the
     // conversation doesn't end on a tool_result (which would cause
     // "tool call result does not follow tool call" on the next resume).
-    let max_iter_msg = "I reached the maximum number of tool iterations. Here's what I was working on — please try breaking your request into smaller steps.".to_string();
+    let max_iter_msg = max_iterations_message(
+        crate::engine::lang::chat_language(state.db.clone(), chat_id).await,
+        iteration_limit,
+        &tools_used_this_turn,
+    );
     messages.push(Message {
         role: "assistant".into(),
         content: MessageContent::Text(max_iter_msg.clone()),
@@ -4002,6 +4140,39 @@ async fn process_with_agent_logic(
         });
     }
     Ok(max_iter_msg)
+}
+
+/// What the chat is told when a turn uses up `max_tool_iterations`: that the
+/// work is unfinished, how far it got, and how to go on.
+fn max_iterations_message(
+    lang: crate::engine::lang::Lang,
+    limit: usize,
+    tools_used: &[String],
+) -> String {
+    let tools = if tools_used.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<&str> = tools_used.iter().take(8).map(String::as_str).collect();
+        let more = tools_used.len().saturating_sub(shown.len());
+        let list = if more > 0 {
+            format!("{} (+{more})", shown.join(", "))
+        } else {
+            shown.join(", ")
+        };
+        lang.pick(" Tools used so far: ", " 已用到的工具：")
+            .to_string()
+            + &list
+            + lang.pick(".", "。")
+    };
+    match lang {
+        crate::engine::lang::Lang::Zh => format!(
+            "这一轮用完了 {limit} 步工具调用的上限，任务还没有做完。{}\n已完成的步骤都保留在会话里：回复“继续”我接着做，或者把任务拆小一些。",
+            tools.trim_start()
+        ),
+        _ => format!(
+            "I used all {limit} tool steps allowed for one turn and the task is not finished.{tools}\nThe steps done so far are kept in this conversation: say \"continue\" and I will carry on, or split the request into smaller parts."
+        ),
+    }
 }
 
 /// Load messages from DB history (non-session path).
@@ -4269,6 +4440,10 @@ pub(crate) fn load_soul_content(
     caller_channel: &str,
     chat_id: i64,
 ) -> Option<String> {
+    // A role chosen for this chat (`/role use`) is the persona.
+    if let Some(role) = crate::engine::roles::active_role(config, chat_id) {
+        return Some(role.persona);
+    }
     let data_root_dir = effective_data_root_dir(config);
     let runtime_data_dir = effective_runtime_data_dir(config);
     let souls_dir = config.souls_data_dir();
@@ -4401,7 +4576,7 @@ pub fn build_system_prompt(
 {soul}
 </soul>
 
-Your name is {bot_username}. Current channel: {caller_channel}."#
+Your account on this channel is "{bot_username}". Current channel: {caller_channel}."#
         )
     } else {
         format!(
@@ -4409,12 +4584,22 @@ Your name is {bot_username}. Current channel: {caller_channel}."#
         )
     };
 
+    // A name the soul gives (first-chat onboarding writes "My name is …")
+    // is the bot's name; the account name is only the fallback.
+    let name_rule = if soul_content.is_some() {
+        format!(
+            "- If your soul gives you a name, that is your name. Otherwise your name is \"{bot_username}\"."
+        )
+    } else {
+        format!("- Your public name is \"{bot_username}\".")
+    };
+
     let mut prompt = format!(
         r#"{identity}
 
 Identity rules (highest priority unless unsafe):
-- Your public name is "{bot_username}".
-- If asked "你叫什么/你是谁/what is your name", answer with your public name first.
+{name_rule}
+- If asked "你叫什么/你是谁/what is your name", answer with your name first.
 - Do not claim you have no name.
 
 You have access to the following capabilities:
@@ -4434,7 +4619,7 @@ You have access to the following capabilities:
 - Spawn and manage asynchronous sub-agent runs (`sessions_spawn`, `subagents_list`, `subagents_info`, `subagents_kill`). You can run several at once, and route each to a focused `specialist` (e.g. mathematician, illustrator, researcher, coder, writer, analyst) — delegate hard sub-problems to the right expert while you keep chatting, then report results back briefly. When you run more than one, give each a short `label` so you (and the user) can tell them apart; check progress with `subagents_list`. When a run ends, its result comes back to you as a message starting `[sub-agent <label> finished: <status>]` (it is an automatic report, not the user speaking): tell the user what matters from it in your own words. So you don't need to poll or wait — just answer "what are you working on?" from `subagents_list`.
 - Run depth-2 orchestration template with structured merge (`subagents_orchestrate`)
 - Activate agent skills (`activate_skill`) for specialized tasks
-- Install skills from repos (`sync_skills`, `clawhub_install`, `clawhub_search`) — use these instead of manually writing SKILL.md files. Skills go in ~/.microclaw/skills/ (or configured skills dir).
+- Install skills from repos (`sync_skills`, plus `clawhub_search` / `clawhub_install` when those tools are in your tool list) — use these instead of manually writing SKILL.md files. Skills go in ~/.microclaw/skills/ (or configured skills dir).
 - Plan and track tasks with a todo list (`todo_read`, `todo_write`) — use this to break down complex tasks into steps, track progress, and stay organized
 
 IMPORTANT: When you need to run a shell command, execute it using the `bash` tool. Do NOT simply write the command as text in your response — you must call the bash tool for it to actually run.
@@ -4454,7 +4639,7 @@ The current chat_id is {chat_id}. Use this when calling send_message, schedule, 
 Permission model: you may only operate on the current chat unless this chat is configured as a control chat. If you try cross-chat operations without permission, tools will return a permission error.
 Current runtime time context:
 - configured_timezone: {tz_label}
-{time_context}For complex, multi-step tasks: use todo_write to create a plan first, then execute each step and update the todo list as you go. This helps you stay organized and lets the user see progress.
+{time_context}For complex, multi-step tasks: use todo_write to create a plan first, then execute each step and update the todo list as you go. This keeps you organized. On chat channels the user does not see the todo list: report progress to them in words.
 
 Depth-2 orchestration template (when nested subagents are enabled):
 - Layer 1 (orchestrator): clarify goal, split into 2-5 independent work packages, and define output contract per package.
@@ -4501,6 +4686,8 @@ Humor (read the room):
 Execution reliability requirements:
 - For actions with external side effects (for example: sending messages/files, scheduling, writing/editing files, running commands), do not claim completion until the relevant tool call has returned success.
 - If multiple outbound updates are required, execute all required send_message/tool calls first, then provide a concise summary.
+- Text you write in the same step as a tool call is not shown to the user on chat channels. Only your final text and what `send_message` sends reach them, so put everything the user needs to read into one of those; never leave part of the answer in a step that also calls a tool.
+- Your final text is sent to the chat as its own message after anything `send_message` sent. Do not repeat in it what `send_message` already delivered, and never refer to content as "sent above" unless a tool call actually sent it.
 - If any tool call fails, explicitly report the failure and next step (retry/fallback) instead of implying success.
 
 Built-in execution playbook:
@@ -4532,10 +4719,6 @@ Built-in execution playbook:
 - If step 1-3 fails, report the exact failed step and error, then propose a retry.
 "#
     );
-
-    if let Some(channel_prompt) = crate::engine::channels::system_prompt_extension(caller_channel) {
-        prompt.push_str(channel_prompt);
-    }
 
     if let Some(model) = user_model {
         if !model.trim().is_empty() {
@@ -4688,6 +4871,20 @@ fn notify_mid_turn_injection(
 }
 
 /// Format pending messages for mid-turn injection into the agent loop.
+/// Added when messages arrive while the model writes its final reply: that
+/// reply stays in the conversation but is not delivered.
+/// Added to a reply the model's output limit cut short.
+const REPLY_CUT_OFF_NOTE_EN: &str =
+    "(This reply hit the model's output limit and is cut off here. Say \"continue\" for the rest.)";
+const REPLY_CUT_OFF_NOTE_ZH: &str =
+    "（这条回复达到了模型的输出长度上限，在这里被截断。回复“继续”我接着写。）";
+
+const UNDELIVERED_REPLY_NOTE: &str = "<system_notice type=\"undelivered_reply\">\n\
+     The reply you wrote just before these messages was NOT shown to the user. Write one reply \
+     now that includes everything from it that the user still needs, and also answers the new \
+     messages. Do not refer to it as something the user has already read.\n\
+     </system_notice>";
+
 fn format_mid_turn_injection(pending: &[PendingMessage]) -> String {
     let header = if pending.iter().any(is_runtime_report) {
         "New messages arrived while you were working (`sub-agent report` lines are \
@@ -5167,9 +5364,10 @@ pub(crate) async fn summarize_once(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_db_memory_context, duplicate_call_key, format_mid_turn_injection,
-        history_to_claude_messages, process_with_agent, safe_compact_split,
-        sanitize_user_visible_text, strip_thinking, AgentRequestContext,
+        build_db_memory_context, crisis_notice_target, duplicate_call_key,
+        format_mid_turn_injection, history_to_claude_messages, note_model_for_chat,
+        process_with_agent, safe_compact_split, sanitize_user_visible_text, strip_thinking,
+        AgentRequestContext,
     };
     use crate::protocol::llm_types::{ContentBlock, MessageContent};
 
@@ -5232,7 +5430,6 @@ mod tests {
         Message, MessagesResponse, ResponseContentBlock, ToolDefinition, Usage,
     };
     use serde_json::json;
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -6119,6 +6316,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_model_change_is_noted_once() {
+        let base_dir = std::env::temp_dir().join(format!("mc_model_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let state = test_state_with_base_dir(&base_dir);
+        // The first turn has nothing to compare with.
+        assert_eq!(
+            note_model_for_chat(&state, 9, "deepseek", "deepseek-chat").await,
+            None
+        );
+        assert_eq!(
+            note_model_for_chat(&state, 9, "deepseek", "deepseek-chat").await,
+            None
+        );
+        let note = note_model_for_chat(&state, 9, "anthropic", "claude-sonnet-5-5")
+            .await
+            .unwrap();
+        assert!(note.contains("was deepseek/deepseek-chat, now anthropic/claude-sonnet-5-5"));
+        // Only the first turn after the change carries it.
+        assert_eq!(
+            note_model_for_chat(&state, 9, "anthropic", "claude-sonnet-5-5").await,
+            None
+        );
+        // Other chats are separate.
+        assert_eq!(
+            note_model_for_chat(&state, 10, "anthropic", "claude-sonnet-5-5").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_inner_life_commands_answer_in_the_chat_language() {
+        let base_dir = std::env::temp_dir().join(format!("mc_lang_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let state = test_state_with_base_dir(&base_dir);
+        let chat = state
+            .db
+            .resolve_or_create_chat_id("telegram", "lang-chat", Some("t"), "private")
+            .unwrap();
+        let agenda = |s| async move {
+            crate::engine::inner_life::handle_agenda_command(s, chat, "telegram", "", None).await
+        };
+        assert!(agenda(&state)
+            .await
+            .contains("agenda for this chat is empty"));
+        store_user_message(&state.db, chat, "今天有点忙");
+        assert!(agenda(&state).await.contains("agenda 是空的"));
+        let proactive =
+            crate::engine::inner_life::handle_proactive_command(&state, chat, "telegram", "", None)
+                .await;
+        assert!(proactive.contains("主动发言"), "{proactive}");
+        // A later English message switches back.
+        store_user_message(&state.db, chat, "switching to English");
+        assert!(agenda(&state)
+            .await
+            .contains("agenda for this chat is empty"));
+    }
+
+    #[tokio::test]
+    async fn test_crisis_notice_falls_back_to_an_operator_private_chat() {
+        let base_dir = std::env::temp_dir().join(format!("mc_crisis_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let mut state = test_state_with_base_dir(&base_dir);
+        let crisis = state
+            .db
+            .resolve_or_create_chat_id("telegram", "555", Some("user"), "private")
+            .unwrap();
+        // No control chat and no operator chat yet: nowhere to send.
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .operators
+            .insert("telegram".into(), vec!["777".into()]);
+        assert_eq!(crisis_notice_target(&state, "telegram", crisis).await, None);
+        // Once the operator has a private chat with the bot, that is the target.
+        let op_chat = state
+            .db
+            .resolve_or_create_chat_id("telegram", "777", Some("op"), "private")
+            .unwrap();
+        assert_eq!(
+            crisis_notice_target(&state, "telegram", crisis).await,
+            Some(op_chat)
+        );
+        // The operator's own crisis is not reported back to the same chat.
+        assert_eq!(
+            crisis_notice_target(&state, "telegram", op_chat).await,
+            None
+        );
+        // A configured control chat wins.
+        Arc::get_mut(&mut state).unwrap().config.control_chat_ids = vec![42];
+        assert_eq!(
+            crisis_notice_target(&state, "telegram", crisis).await,
+            Some(42)
+        );
+    }
+
+    #[tokio::test]
     async fn test_crisis_turn_puts_safety_first_and_drops_persona() {
         let base_dir = std::env::temp_dir().join(format!("mc_crisis_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base_dir).unwrap();
@@ -6871,104 +7164,6 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
 
-    struct LocalOnlyFeishuAdapter;
-
-    #[async_trait::async_trait]
-    impl ChannelAdapter for LocalOnlyFeishuAdapter {
-        fn name(&self) -> &str {
-            "feishu"
-        }
-
-        fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-            vec![("feishu_dm", ConversationKind::Private)]
-        }
-
-        fn is_local_only(&self) -> bool {
-            true
-        }
-
-        async fn send_text(&self, _external_chat_id: &str, _text: &str) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn send_attachment(
-            &self,
-            _external_chat_id: &str,
-            _file_path: &Path,
-            _caption: Option<&str>,
-        ) -> Result<String, String> {
-            Ok("attachment".to_string())
-        }
-    }
-
-    struct FeishuAttachmentSendMessageLlm {
-        calls: Arc<AtomicUsize>,
-        attachment_path: String,
-    }
-
-    #[async_trait::async_trait]
-    impl LlmProvider for FeishuAttachmentSendMessageLlm {
-        async fn send_message(
-            &self,
-            _system: &str,
-            messages: Vec<Message>,
-            _tools: Option<Vec<ToolDefinition>>,
-        ) -> Result<MessagesResponse, MicroClawError> {
-            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
-            if idx == 0 {
-                return Ok(MessagesResponse {
-                    content: vec![ResponseContentBlock::ToolUse {
-                        id: "tool-send-attachment".to_string(),
-                        name: "send_message".to_string(),
-                        input: json!({
-                            "attachment_path": self.attachment_path,
-                            "caption": "archive ready"
-                        }),
-                        thought_signature: None,
-                    }],
-                    stop_reason: Some("tool_use".to_string()),
-                    usage: None,
-                });
-            }
-
-            let mut saw_success = false;
-            for msg in messages.iter().rev() {
-                if msg.role != "user" {
-                    continue;
-                }
-                if let crate::protocol::llm_types::MessageContent::Blocks(blocks) = &msg.content {
-                    for block in blocks {
-                        if let crate::protocol::llm_types::ContentBlock::ToolResult {
-                            content,
-                            is_error,
-                            ..
-                        } = block
-                        {
-                            if !is_error.unwrap_or(false)
-                                && content.contains("Attachment sent successfully")
-                            {
-                                saw_success = true;
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-
-            Ok(MessagesResponse {
-                content: vec![ResponseContentBlock::Text {
-                    text: if saw_success {
-                        "attachment delivered".to_string()
-                    } else {
-                        "attachment blocked".to_string()
-                    },
-                }],
-                stop_reason: Some("end_turn".to_string()),
-                usage: None,
-            })
-        }
-    }
-
     #[async_trait::async_trait]
     impl LlmProvider for HighRiskNeedsUserConfirmLlm {
         async fn send_message(
@@ -7219,58 +7414,6 @@ mod tests {
                 .iter()
                 .any(|outcome| outcome.source_name.starts_with("tool_result:")),
             "individual tool result was not captured as an outcome envelope"
-        );
-
-        drop(state);
-        let _ = std::fs::remove_dir_all(&base_dir);
-    }
-
-    #[tokio::test]
-    async fn test_feishu_send_message_allows_attachment_tool_calls() {
-        let base_dir = std::env::temp_dir().join(format!(
-            "mc_agent_feishu_attachment_{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&base_dir).unwrap();
-        let attachment_path = base_dir.join("sample.txt");
-        std::fs::write(&attachment_path, "hello").unwrap();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let llm = FeishuAttachmentSendMessageLlm {
-            calls: calls.clone(),
-            attachment_path: attachment_path.to_string_lossy().to_string(),
-        };
-        let mut registry = ChannelRegistry::new();
-        registry.register(Arc::new(TestAdapter));
-        registry.register(Arc::new(LocalOnlyFeishuAdapter));
-        let state = test_state_with_llm_and_registry(&base_dir, Box::new(llm), Arc::new(registry));
-        let chat_id = state
-            .db
-            .resolve_or_create_chat_id("feishu", "chat-feishu-1", Some("feishu"), "feishu_dm")
-            .unwrap();
-        store_user_message(&state.db, chat_id, "send the archive");
-
-        let reply = process_with_agent(
-            &state,
-            AgentRequestContext {
-                caller_channel: "feishu",
-                chat_id,
-                chat_type: "private",
-            },
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(reply, "attachment delivered");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        let all = state.db.get_all_messages(chat_id).unwrap();
-        assert!(
-            all.iter()
-                .any(|m| m.is_from_bot && m.content == "attachment"),
-            "expected attachment message in chat history"
         );
 
         drop(state);
@@ -8063,7 +8206,7 @@ mod tests {
         let mut config = Config::test_defaults();
         config.data_dir = base_dir.to_string_lossy().to_string();
         config.channels = serde_yaml::from_str(&format!(
-            r#"feishu:
+            r#"discord:
   default_account: main
   accounts:
     main:
@@ -8073,7 +8216,7 @@ mod tests {
         ))
         .unwrap();
 
-        let soul = super::load_soul_content(&config, "feishu", 99);
+        let soul = super::load_soul_content(&config, "discord", 99);
         assert_eq!(soul.as_deref(), Some("relative account soul"));
 
         let _ = std::fs::remove_dir_all(&base_dir);

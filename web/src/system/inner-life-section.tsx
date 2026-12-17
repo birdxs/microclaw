@@ -1,7 +1,9 @@
 // Inner life (1.2): what dreaming changed (with undo), the bot's agenda in
 // each chat, and its proactive decisions, silent ones included. Backed by
 // /api/v1/memory/dreams, /api/v1/agenda and /api/v1/proactive/logs.
-import { useCallback, useEffect, useState } from 'react'
+// Roles (1.4): pick a chat's role, as `/role use` (/api/v1/roles,
+// /api/v1/chats/:id/role).
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errorText, post, send } from '../api/client'
 import { paths } from '../api/paths'
 import { formatTimestamp } from '../lib/format'
@@ -44,6 +46,14 @@ type ProactiveLog = {
   tokens: number
 }
 
+type Role = {
+  name: string
+  title: string
+  title_en?: string | null
+  description: string
+  built_in: boolean
+}
+
 function dreamTone(status: string): Tone {
   if (status === 'applied') return 'ok'
   if (status === 'refused' || status === 'failed') return 'danger'
@@ -65,6 +75,10 @@ export function InnerLifeSection() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(false)
+  const [roles, setRoles] = useState<Role[]>([])
+  const [roleChat, setRoleChat] = useState('')
+  const [currentRole, setCurrentRole] = useState<string | null>(null)
+  const [pickedRole, setPickedRole] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -88,6 +102,47 @@ export function InnerLifeSection() {
   useEffect(() => {
     void load()
   }, [load])
+
+  const chatNumber = /^-?\d+$/.test(roleChat.trim()) ? Number(roleChat.trim()) : undefined
+
+  // Typing a chat id starts one request per keystroke. Only the newest answer
+  // counts, and it never replaces a role picked while it was on its way.
+  const rolesRequest = useRef(0)
+  const rolePicked = useRef(false)
+
+  const loadRoles = useCallback(async (chatId?: number) => {
+    const request = ++rolesRequest.current
+    try {
+      const res = await api<{ roles: Role[]; current: string | null }>(paths.roles(chatId))
+      if (request !== rolesRequest.current) return
+      setRoles(res.roles ?? [])
+      setCurrentRole(res.current ?? null)
+      if (!rolePicked.current) setPickedRole(res.current ?? '')
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }, [])
+
+  useEffect(() => {
+    rolePicked.current = false
+    void loadRoles(chatNumber)
+  }, [loadRoles, chatNumber])
+
+  const applyRole = async () => {
+    if (chatNumber === undefined) return
+    try {
+      const res = await send<{ role: string | null; switches: string[] }>('PUT', paths.chatRole(chatNumber), {
+        role: pickedRole || null,
+      })
+      const title = roles.find((r) => r.name === res.role)?.title
+      const extra = res.switches.length > 0 ? ` (${res.switches.join(', ')})` : ''
+      setNotice(title ? `Chat ${chatNumber} now uses ${title}${extra}.` : `Chat ${chatNumber} is back to the default persona.`)
+      rolePicked.current = false
+      void loadRoles(chatNumber)
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }
 
   const undo = async (id: number) => {
     try {
@@ -118,6 +173,59 @@ export function InnerLifeSection() {
     >
       {error ? <Notice tone="danger">{error}</Notice> : null}
       {notice ? <Notice tone="ok">{notice}</Notice> : null}
+
+      <Disclosure title="Roles" meta={`${roles.length}`} testId="roles">
+        <p className="muted small">
+          A role sets the persona, what to remember and the proactive defaults for one chat (same as <code>/role use</code>).
+        </p>
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          <label className="small">
+            Chat id{' '}
+            <input
+              data-testid="role-chat"
+              inputMode="numeric"
+              value={roleChat}
+              onChange={(e) => setRoleChat(e.target.value)}
+              placeholder="e.g. 42"
+              size={10}
+              style={{ maxWidth: '100%' }}
+            />
+          </label>
+          <select
+            data-testid="role-select"
+            value={pickedRole}
+            onChange={(e) => {
+              rolePicked.current = true
+              setPickedRole(e.target.value)
+            }}
+            style={{ maxWidth: '100%', minWidth: 0 }}
+          >
+            <option value="">Default persona</option>
+            {roles.map((r) => (
+              <option key={r.name} value={r.name}>
+                {r.title}
+                {r.title_en ? ` (${r.title_en})` : ''}
+              </option>
+            ))}
+          </select>
+          <Button small onClick={() => void applyRole()} disabled={chatNumber === undefined || pickedRole === (currentRole ?? '')}>
+            Apply
+          </Button>
+        </div>
+        {chatNumber !== undefined ? (
+          <p className="muted small" data-testid="role-current">
+            Current: {roles.find((r) => r.name === currentRole)?.title ?? 'default persona'}
+          </p>
+        ) : null}
+        <ul className="list small">
+          {roles.map((r) => (
+            <li key={r.name}>
+              <strong>{r.title}</strong> <code>{r.name}</code>
+              {r.built_in ? null : <Badge>custom</Badge>} {r.description}
+            </li>
+          ))}
+        </ul>
+      </Disclosure>
 
       <Disclosure title="Dream log" meta={`${dreams.length}`} open={dreams.length > 0} testId="dream-log">
         {dreams.length === 0 ? <p className="muted">No dreams yet.</p> : null}

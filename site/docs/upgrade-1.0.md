@@ -51,12 +51,16 @@ start with the list of keys and their fixes.
 
 ### Database migration {#database-migration}
 
-`[database-migration] Database schema v44 -> v45`
+`[database-migration] Database schema v44 -> v50`
 
-0.31.0 wrote schema v44. 1.0 adds v45 (scheduled-task kinds, a state for
-every run, delivery status, token counts, failure-notice counters). The
-migration runs in `upgrade --migrate` or at the first start, always after an
-automatic backup. Nothing to do by hand.
+0.31.0 wrote schema v44. 1.0 added v45 (scheduled-task kinds, a state for
+every run, delivery status, token counts, failure-notice counters); later
+releases added v46 (usage and audit, 1.1), v47 (memory owners, 1.1), v48
+(dreams, agenda, proactive logs, 1.2), v49 (alerts, memory store, linked
+identities, pending approvals, 1.4) and v50 (agent workspaces, 1.6). The
+current release writes v50; the finding names the version your database is
+at. The migration runs in `upgrade --migrate` or at the first start, always
+after an automatic backup. Nothing to do by hand.
 
 ### Data directory older than 0.31 {#below-baseline}
 
@@ -92,6 +96,12 @@ fails with a message naming the key and its replacement.
 | `timezone` | `override_timezone` | Comments the line out. 0.31 read `timezone` but ignored it and used the system timezone, so nothing changes. Set `override_timezone: "<IANA name>"` if you want to pin one. |
 | `web_auth_token` | removed | Comments the line out. It was ignored since operator passwords exist. Use `microclaw web password <new>` and API keys (Web console → System). |
 | `channels.web.auth_token` | removed | Comments the line out (same as above). |
+| `interjection` (removed in 1.3) | `proactive.group_interjection` | Nothing: loading fails until you delete the section. Set `proactive.enabled: true` and `proactive.group_interjection: true` for the same behaviour behind a motive check and a cost cap. |
+| `idle_checkin` (removed in 1.3) | `proactive.idle_checkin_hours` | Nothing: loading fails until you delete the section. Set `proactive.enabled: true` and `proactive.idle_checkin_hours: <hours>`. |
+| `subagents.run_timeout_secs` (removed in 1.4) | `subagents.stall_timeout_secs` | Comments the line out (until then loading fails). A sub-agent now runs until it is done; it is stopped only when it makes no progress for `stall_timeout_secs` (default 600; an alert first, cancelled after twice that). |
+| `subagents.max_tokens_per_run` (removed in 1.4) | `token_budget` on `sessions_spawn`, `budgets.*` | Comments the line out. Sub-agents have no token cap; watchdog alerts (`alerts.*`) report fast spending, and `budgets.*` stays an optional hard limit. |
+| `subagents.max_children_per_run` (removed in 1.4) | `subagents.max_concurrent` | Comments the line out. Concurrency is bounded by `max_concurrent` / `max_active_per_chat`. |
+| `subagents.orchestrate_max_workers` (removed in 1.4) | `subagents.max_active_per_chat` | Comments the line out. `subagents_orchestrate` runs up to `max_active_per_chat` workers. |
 | `channels.<name>.model: <provider preset alias>` (also under `accounts.<id>`) | `channels.<name>.provider_preset: <alias>` | Rewrites the key. 0.31 guessed this at load time; 1.0 reads `model` as a model name only. |
 
 In-code migrations older than 0.31 that are gone with them:
@@ -104,7 +114,7 @@ In-code migrations older than 0.31 that are gone with them:
 The 0.31 flat channel keys moved into their sections. A file **without**
 `version` (a 0.31 file) still loads them, so an unmigrated install keeps
 running; a `version: 1` file that has one is refused with the replacement
-named. `--migrate` moves them, and the setup wizard, the Web console and
+named. `--migrate` moves them, and `microclaw setup`, the Web console and
 `PUT /api/v1/config` read and write only the nested form (the API answers
 `400` for a flat field and names the nested one):
 
@@ -132,12 +142,12 @@ telegram_bot_token: "123:abc"
 bot_username: "my_bot"
 allowed_groups: [-1001234567890]
 llm_providers:
-  fast: { provider: openai, model: gpt-4o-mini }
+  fast: { provider: openai, default_model: gpt-4o-mini }
 
 # 1.0 (after `microclaw upgrade --migrate`)
 version: 1
 provider_presets:
-  fast: { provider: openai, model: gpt-4o-mini }
+  fast: { provider: openai, default_model: gpt-4o-mini }
 channels:
   telegram:
     enabled: true
@@ -170,7 +180,7 @@ channel itself.
 `[config-version] Config has no version (0.31-style file)`
 
 1.0 configs carry `version: 1` at the top. A file without it still loads
-(with the same key checks). `--migrate` adds the line; the setup wizard and
+(with the same key checks). `--migrate` adds the line; `microclaw setup` and
 the example file write it. A `version` this binary does not know is refused.
 
 ### Removed channels {#removed-channels}
@@ -222,6 +232,7 @@ channels:
 | `imessage` | `service` | no replacement in the Server |
 | `weixin` (removed in 1.1.1) | `webhook_token`, `allowed_user_ids`, `accounts.<id>`, `base_url`, `cdn_base_url` | `token`, `allowed_senders`; `outbound_url` of a bridge that logs in to the Weixin iLink bot API, polls for messages and sends replies. Each account becomes `weixin-<id>` |
 | `irc` (removed in 1.1.1) | `server`, `port`, `nick`, `channels`, `password`, `tls`, `mention_required`, `experimental` | `token`; `outbound_url` of an IRC bot that joins your channels and relays lines both ways. Mention filtering moves into the bridge |
+| `feishu` (removed in 1.8.0) | `app_id`, `app_secret`, `domain`, `connection_mode`, `allowed_chats`, `webhook_path`, `verification_token`, `encrypt_key`, `topic_mode`, `ack_reaction`, `accounts.<id>` | `token`; `outbound_url` of a bridge that receives Feishu events and sends replies with the Feishu Open API. Chat filtering moves into the bridge |
 
 **Weixin and IRC (1.1.1).** Both channels were removed in 1.1.1: Weixin's
 iLink bot API is closed and could not be tested automatically, and IRC had
@@ -251,6 +262,8 @@ channels:
         outbound_url: "<URL of your bridge>"
 # your bridge connects to irc.example.com:6667 (tls: false) as microclaw and joins #general
 ```
+
+**Feishu / Lark (1.8.0).** The channel was removed in 1.8.0. Nobody on the project could test it against a live tenant any more, and an adapter that is not tested breaks without anyone noticing. A config with `channels.feishu` fails to load; the dry run prints the webhook account to start from. Through the webhook channel a reply is one text message: approval prompts are text (reply `1` / `2` / `3`), and there are no progress edits, pinned messages, reactions or files.
 
 What changes for the bridge:
 
@@ -285,8 +298,13 @@ once at `http://127.0.0.1:10961`. From 1.0 it is accepted **only from the
 machine itself**:
 
 - the TCP peer must be a loopback address, **and**
-- the request must carry none of `X-Forwarded-For`, `Forwarded`, `X-Real-IP`
-  (a reverse proxy on the same host looks like loopback otherwise).
+- the request must carry no proxy forwarding header (`X-Forwarded-For`,
+  `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `Via`, `CF-Connecting-IP` and
+  the like; a reverse proxy on the same host looks like loopback
+  otherwise), **and**
+- a `Host` or `Origin` header, when present, must name a loopback host
+  (`localhost`, `127.0.0.1`, `[::1]`), so a page on another site cannot use
+  it through the browser.
 
 Any other login while the default password is in effect is refused with
 `403` and `"error": "default_password_local_only"`. A password you set
@@ -298,7 +316,7 @@ NAS, VPS), informational otherwise. Set a password in one of three ways:
 | Way | When |
 |---|---|
 | `microclaw web password <new>` (or `microclaw web password-generate`) | On the server. Min 8 characters; revokes Web sessions. |
-| `microclaw setup` → "Web operator password" | While (re)configuring. |
+| `microclaw setup` → Storage section, "Web console password" (or `microclaw setup --yes --web-password-env <VAR>`) | While (re)configuring. |
 | `MICROCLAW_WEB_PASSWORD=<new>` in the environment | Containers. Read at startup and stored only while no password of your own is stored (none, or still the default); it never overrides a password set later. |
 
 At startup one log line says which case applies; with a non-loopback
@@ -421,36 +439,23 @@ mode.
 
 ### Channels
 
-Supported: Telegram, Discord, Slack, Feishu / Lark, Web and the generic
+Supported: Telegram, Discord, Slack, Web and the generic
 [`webhook` channel](./channel-setup-webhook). The removed ones, including
-Weixin and IRC (removed in 1.1.1), are covered [above](#removed-channels).
+Weixin and IRC (removed in 1.1.1) and Feishu / Lark (removed in 1.8.0), are
+covered [above](#removed-channels).
 
-- **Feishu / Lark approval buttons**: approval prompts are now an
-  interactive card. Subscribe the app to the card action callback
-  (`card.action.trigger`) and grant it permission to send and update
-  interactive cards; without the subscription a tap does nothing (the text
-  reply `1` / `2` / `3` still works). In webhook mode a configured
-  `verification_token` is now checked on every event and callback, not only
-  on the URL challenge. Feishu also gains the progress heartbeat, file-diff
-  messages, reply quotes and pinning. See
-  [Feishu / Lark setup](./channel-setup-feishu-lark).
 - **One inbound pipeline.** Every channel now goes through the same steps
   (duplicate drop, slash commands, storage, group mention gating, turn
   queue, typing, run, heartbeat, approvals, delivery with the outbox). What
   you may notice:
   - slash commands are not answered in a Telegram group that is not in
-    `allowed_groups`, and command replies go to the topic they were sent in;
-  - Feishu queues a message that arrives during a running
-    turn and answer it afterwards, and retry a failed send through the
-    delivery outbox instead of recording it as delivered;
-  - Feishu no longer stores slash commands in chat history;
-  - Feishu's `show_progress` tool log is replaced by the shared heartbeat.
+    `allowed_groups`, and command replies go to the topic they were sent in.
 - **Declared capabilities.** Progress heartbeats, approval buttons and diff
   messages appear only where the channel can do them (webhook: no
   heartbeat, text approvals). The
   [capability matrix](./generated-channel-capabilities) lists them.
 - **A cargo feature per channel** (`channel-telegram`, `channel-discord`,
-  `channel-slack`, `channel-feishu`, `channel-webhook`; all on by default). Only matters if you build from source
+  `channel-slack`, `channel-webhook`; all on by default). Only matters if you build from source
   with `--no-default-features`: a config that enables a channel the build
   lacks fails at start.
 

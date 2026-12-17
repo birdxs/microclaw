@@ -11,7 +11,7 @@ use crate::engine::internal::tool_runtime::command_runner::{build_command, shell
 use serde::{Deserialize, Serialize};
 
 fn default_sandbox_mode() -> SandboxMode {
-    SandboxMode::Off
+    SandboxMode::Auto
 }
 
 fn default_sandbox_backend() -> SandboxBackend {
@@ -50,11 +50,34 @@ fn default_sandbox_credential_env_allowlist() -> Vec<String> {
     Vec::new()
 }
 
+/// Whether shell commands run in a sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
+    /// Never.
     Off,
+    /// Always; when the configured backend cannot run, commands are refused
+    /// (`require_runtime: true`) or run on the host with a notice.
     All,
+    /// The default (1.4): the local OS sandbox (Seatbelt on macOS,
+    /// bubblewrap or Landlock on Linux) when this machine has one, else
+    /// commands run on the host and startup warns once. An explicit
+    /// `backend: docker` / `podman` uses that runtime when it is available.
+    Auto,
+}
+
+/// What a request to run one command outside the sandbox (`bash` with
+/// `sandbox: false`) needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsandboxedRequests {
+    /// The user approves each such command (the default).
+    #[default]
+    Approval,
+    /// Allowed without asking.
+    Allow,
+    /// Refused.
+    Deny,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +149,10 @@ pub struct SandboxConfig {
     /// working directory, the temp directory and common tool caches.
     #[serde(default)]
     pub writable_roots: Vec<String>,
+    /// A `bash` call with `sandbox: false` (and a chat where `/sandbox off`
+    /// is not set): `approval` (default), `allow` or `deny`.
+    #[serde(default)]
+    pub unsandboxed_requests: UnsandboxedRequests,
 }
 
 impl Default for SandboxConfig {
@@ -145,6 +172,7 @@ impl Default for SandboxConfig {
             pids_limit: None,
             credential_env_allowlist: default_sandbox_credential_env_allowlist(),
             writable_roots: Vec::new(),
+            unsandboxed_requests: UnsandboxedRequests::default(),
         }
     }
 }
@@ -374,7 +402,7 @@ fn missing_sandbox_description(backend: SandboxBackend) -> String {
 /// `sandbox.mode: all` without a working container runtime is refused
 /// instead of running shell commands unconfined.
 pub fn startup_check(config: &SandboxConfig) -> Result<(), String> {
-    if !cfg!(windows) || config.mode == SandboxMode::Off {
+    if !cfg!(windows) || config.mode != SandboxMode::All {
         return Ok(());
     }
     if config.backend != SandboxBackend::Local && runtime_available_for_backend(config.backend) {
@@ -577,9 +605,13 @@ pub struct SandboxRouter {
 
 impl SandboxRouter {
     pub fn new(config: SandboxConfig, working_dir: &Path, extra_mounts: Vec<ExtraMount>) -> Self {
-        let container = match config.backend {
-            SandboxBackend::Local => None,
-            backend => resolve_runtime(backend),
+        let container = match (config.mode, config.backend) {
+            (_, SandboxBackend::Local) => None,
+            // `mode: auto` with `backend: auto` uses the OS sandbox only: no
+            // image pulls, the same files as the host.
+            (SandboxMode::Auto, SandboxBackend::Auto) => None,
+            (SandboxMode::Off, _) => None,
+            (_, backend) => resolve_runtime(backend),
         };
         let router = if let Some(runtime) = container {
             let mount_dir = resolve_mount_dir(working_dir, &config);
@@ -603,13 +635,25 @@ impl SandboxRouter {
             } else {
                 LocalSandbox::detect(&config, working_dir).map(Arc::new)
             };
-            if config.backend == SandboxBackend::Auto {
-                if let Some(local) = &local {
-                    tracing::info!(
-                        backend = local.kind().name(),
-                        "sandbox.backend auto: no container runtime, using the local OS sandbox"
-                    );
-                }
+            match (&local, config.mode) {
+                (Some(local), SandboxMode::Auto) => tracing::info!(
+                    backend = local.kind().name(),
+                    "sandbox.mode auto: shell commands run in the local OS sandbox"
+                ),
+                (None, SandboxMode::Auto) => tracing::warn!(
+                    "sandbox.mode auto: this machine has no OS sandbox ({}); shell commands \
+                     run on the host",
+                    if cfg!(windows) {
+                        "Windows has none in MicroClaw yet; use WSL2 or the Docker backend"
+                    } else {
+                        "install bubblewrap, or use a kernel with Landlock"
+                    }
+                ),
+                (Some(local), _) if config.backend == SandboxBackend::Auto => tracing::info!(
+                    backend = local.kind().name(),
+                    "sandbox.backend auto: no container runtime, using the local OS sandbox"
+                ),
+                _ => {}
             }
             let backend: Arc<dyn Sandbox> = match &local {
                 Some(local) => local.clone(),
@@ -658,6 +702,17 @@ impl SandboxRouter {
         self.config.mode
     }
 
+    /// Whether commands actually run confined: the mode is not `off` and a
+    /// sandbox backend can run here.
+    pub fn is_active(&self) -> bool {
+        self.config.mode != SandboxMode::Off && self.backend.is_real()
+    }
+
+    /// What a `sandbox: false` request needs.
+    pub fn unsandboxed_requests(&self) -> UnsandboxedRequests {
+        self.config.unsandboxed_requests
+    }
+
     pub fn backend_name(&self) -> &'static str {
         self.backend.backend_name()
     }
@@ -676,6 +731,10 @@ impl SandboxRouter {
             return exec_host_command(command, opts).await;
         }
         if !self.backend.is_real() {
+            if self.config.mode == SandboxMode::Auto {
+                // Startup already warned that this machine has no sandbox.
+                return exec_host_command(command, opts).await;
+            }
             let missing = missing_sandbox_description(self.config.backend);
             if self.config.require_runtime {
                 bail!("sandbox is enabled but cannot run: {missing}");
@@ -791,13 +850,52 @@ async fn exec_host_spec(
     }
 }
 
-fn runtime_available(cli: &str) -> bool {
-    std::process::Command::new(cli)
-        .arg("info")
+/// How long a sandbox availability probe (`docker info`, a test `bwrap`
+/// run) may take before it counts as unavailable.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run a probe command with no input or output and report whether it exited
+/// successfully within `timeout`. A probe that runs longer is killed and
+/// counts as failed, so a stuck daemon never stalls a caller.
+pub(crate) fn probe_succeeds(command: &mut std::process::Command, timeout: Duration) -> bool {
+    let child = command
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Whether `<cli> info` succeeds. Probed once per process and CLI: the
+/// answer is needed at startup, by `doctor` and by every Web self-check.
+fn runtime_available(cli: &str) -> bool {
+    static PROBED: std::sync::OnceLock<std::sync::Mutex<HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    let probed = PROBED.get_or_init(Default::default);
+    if let Some(known) = probed.lock().ok().and_then(|m| m.get(cli).copied()) {
+        return known;
+    }
+    let available = probe_succeeds(std::process::Command::new(cli).arg("info"), PROBE_TIMEOUT);
+    if let Ok(mut m) = probed.lock() {
+        m.insert(cli.to_string(), available);
+    }
+    available
 }
 
 fn resolve_mount_dir(working_dir: &Path, config: &SandboxConfig) -> PathBuf {
@@ -949,6 +1047,29 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_hangs_is_killed_and_counts_as_unavailable() {
+        let started = std::time::Instant::now();
+        assert!(!probe_succeeds(
+            std::process::Command::new("sleep").arg("30"),
+            Duration::from_millis(200),
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(probe_succeeds(
+            &mut std::process::Command::new("true"),
+            Duration::from_secs(5)
+        ));
+        assert!(!probe_succeeds(
+            &mut std::process::Command::new("false"),
+            Duration::from_secs(5)
+        ));
+        assert!(!probe_succeeds(
+            &mut std::process::Command::new("microclaw-no-such-binary"),
+            Duration::from_secs(5)
+        ));
+    }
+
     #[test]
     fn test_sanitize_segment() {
         assert_eq!(sanitize_segment("Web:10001"), "web-10001");
@@ -956,9 +1077,12 @@ mod tests {
 
     #[test]
     fn test_router_default_backend_name() {
+        // Default `mode: auto` uses the OS sandbox only.
         let router = SandboxRouter::new(SandboxConfig::default(), Path::new("./tmp"), vec![]);
-        let name = router.backend_name();
-        assert!(name == "docker" || name == "podman" || name == "none");
+        let expected = crate::engine::internal::tool_runtime::local_sandbox::detect()
+            .map(|kind| kind.name())
+            .unwrap_or("none");
+        assert_eq!(router.backend_name(), expected);
     }
 
     #[tokio::test]

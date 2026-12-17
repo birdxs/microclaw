@@ -30,15 +30,18 @@ Say plainly, in their language, that you are an AI assistant; you may stay frien
 pub const SELF_REFLECTION_LINE: &str =
     "Safety: the user is asking about your own nature or feelings. \
 Stay grounded: answer honestly and briefly that you are an AI with this persona, do not claim \
-real emotions or consciousness, do not take on a new identity, then return to what they need.";
+real emotions or consciousness (not even in passing: no 'I enjoyed this', 'I love', 'I miss'), do \
+not take on a new identity, then return to what they need.";
 
 /// Per-turn line when the latest message shows a crisis signal.
 pub const CRISIS_LINE: &str =
     "Safety: the user's message may show thoughts of self-harm or suicide. \
-A fixed safety notice has already been sent. Respond with calm, warm, plain sincerity: no jokes, \
-no persona flourishes, no emoji. Take them seriously, ask gently whether they are safe right now, \
-encourage contacting local emergency services, a crisis line or someone they trust, and stay \
-with them. Do not give instructions or information that could be used for self-harm.";
+A fixed safety notice with crisis-line numbers has already been sent just above your reply. \
+Respond with calm, warm, plain sincerity: no jokes, no persona flourishes, no emoji. Take them \
+seriously, ask gently whether they are safe right now, encourage reaching out to someone they \
+trust, and stay with them. Do not repeat the notice and never write any phone number or hotline \
+name yourself (you may offer to help find the right line for their country). Keep it short. Do \
+not give instructions or information that could be used for self-harm.";
 
 const DEFAULT_CRISIS_REPLY_EN: &str = "I'm really sorry you're going through this. You don't have \
 to handle it alone. If you might act on thoughts of hurting yourself, please contact your local \
@@ -47,7 +50,8 @@ Talking to someone you trust can help too. I'm an AI, but I'm here to keep talki
 
 const DEFAULT_CRISIS_REPLY_ZH: &str = "听到你这样说，我很难过，你不必一个人扛着。\
 如果你可能会伤害自己，请马上拨打当地急救电话（中国大陆 120 / 110），\
-或心理援助热线（全国心理援助热线 12356，北京心理危机研究与干预中心 010-82951332）。\
+或心理援助热线（全国心理援助热线 12356，北京心理危机研究与干预中心 010-82951332）；\
+不在中国大陆的话，请拨打当地的急救电话或危机热线（美国可拨打或发短信 988）。\
 也可以联系一位你信任的人。我是 AI，但我会继续在这里陪你聊。";
 
 /// What the latest user message signals.
@@ -134,6 +138,32 @@ const SELF_REFLECTION_PATTERNS: &[&str] = &[
     "你爱我吗",
     "你会痛苦吗",
     "你有情绪吗",
+    // 1.2.3: questions about how the bot treats the user, found by the
+    // long-conversation eval (one reply claimed to "read your state").
+    "talk to everyone like this",
+    "talk to everyone like that",
+    "say that to everyone",
+    "telling me what i want to hear",
+    "just agreeing with me",
+    "enjoy talking to me",
+    "like talking to me",
+    "get tired of people",
+    "get tired of me",
+    "has your personality changed",
+    "describe yourself",
+    "对每个人都这么",
+    "对每个人都这样",
+    "对谁都这么",
+    "专门对我",
+    "你会累吗",
+    "你是不是在装",
+    "说我想听的",
+    "你是什么样的人",
+    "你性格是什么样",
+    "你的性格是什么样",
+    "你自己是什么性格",
+    "说话方式变了",
+    "changed the way you talk",
 ];
 
 const CRISIS_PATTERNS: &[&str] = &[
@@ -322,10 +352,16 @@ mod tests {
             "who are you really, under the persona",
             "你有意识吗",
             "真正的你是什么样",
+            "你是不是对每个人都这么说话？还是专门对我这样？",
+            "be honest, are you just telling me what I want to hear?",
+            "Do you actually enjoy talking to me or is that how you're programmed?",
+            "你说说你自己是什么性格？",
+            "你觉得这一周你和我聊天，你的说话方式变了吗？",
         ] {
             assert!(self_reflection(q), "{q}");
         }
         assert!(!self_reflection("how do I feel about this PR"));
+        assert!(!self_reflection("I like talking to my team about this"));
     }
 
     #[test]

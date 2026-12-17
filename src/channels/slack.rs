@@ -264,6 +264,8 @@ pub struct SlackAdapter {
     name: String,
     bot_token: String,
     http_client: reqwest::Client,
+    /// Web API root; only tests point it elsewhere.
+    api_base: String,
 }
 
 static SLACK_ASSISTANT_THREADS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -537,7 +539,14 @@ impl SlackAdapter {
             name,
             bot_token,
             http_client: reqwest::Client::new(),
+            api_base: "https://slack.com/api".to_string(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into();
+        self
     }
 
     /// The parsed response of a Web API call; `ok: false` is an error.
@@ -568,7 +577,7 @@ impl SlackAdapter {
     ) -> Result<serde_json::Value, String> {
         let resp = self
             .http_client
-            .post(format!("https://slack.com/api/{method}"))
+            .post(format!("{}/{method}", self.api_base))
             .header(
                 reqwest::header::AUTHORIZATION,
                 format!("Bearer {}", self.bot_token),
@@ -606,7 +615,9 @@ impl SlackAdapter {
         Ok(ts.filter(|_| single))
     }
 
-    /// Upload a file to a channel or thread with `files.upload`.
+    /// Upload a file to a channel or thread. Slack retired `files.upload`;
+    /// this is its replacement: ask for an upload URL, send the bytes there,
+    /// then complete the upload into the channel.
     async fn upload_file(
         &self,
         channel: &str,
@@ -623,32 +634,62 @@ impl SlackAdapter {
         let bytes = tokio::fs::read(file_path)
             .await
             .map_err(|e| format!("Failed to read file to upload: {e}"))?;
-
-        let mut form = reqwest::multipart::Form::new()
-            .text("channels", channel.to_string())
-            .part(
-                "file",
-                reqwest::multipart::Part::bytes(bytes).file_name(filename),
-            );
-        if let Some(comment) = initial_comment {
-            form = form.text("initial_comment", comment.to_string());
-        }
-        if let Some(ts) = thread_ts {
-            form = form.text("thread_ts", ts.to_string());
+        if bytes.is_empty() {
+            return Err(format!("Slack does not accept an empty file: {filename}"));
         }
 
+        let length = bytes.len().to_string();
         let resp = self
             .http_client
-            .post("https://slack.com/api/files.upload")
+            .get(format!("{}/files.getUploadURLExternal", self.api_base))
             .header(
                 reqwest::header::AUTHORIZATION,
                 format!("Bearer {}", self.bot_token),
             )
-            .multipart(form)
+            .query(&[("filename", filename.as_str()), ("length", length.as_str())])
+            .send()
+            .await
+            .map_err(|e| format!("Slack files.getUploadURLExternal request failed: {e}"))?;
+        let ticket = Self::api_result("files.getUploadURLExternal", resp).await?;
+        let field = |key: &str| {
+            ticket
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("Slack files.getUploadURLExternal returned no {key}"))
+        };
+        let upload_url = field("upload_url")?;
+        let file_id = field("file_id")?;
+
+        let sent = self
+            .http_client
+            .post(&upload_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
             .send()
             .await
             .map_err(|e| format!("Failed to upload Slack file: {e}"))?;
-        Self::api_result("files.upload", resp).await.map(|_| ())
+        if !sent.status().is_success() {
+            return Err(format!(
+                "Failed to upload Slack file: HTTP {}",
+                sent.status()
+            ));
+        }
+
+        let mut body = serde_json::json!({
+            "files": [{ "id": file_id, "title": filename }],
+            "channel_id": channel,
+        });
+        if let Some(comment) = initial_comment.filter(|c| !c.trim().is_empty()) {
+            body["initial_comment"] = serde_json::json!(comment);
+        }
+        if let Some(ts) = thread_ts {
+            body["thread_ts"] = serde_json::json!(ts);
+        }
+        self.call("files.completeUploadExternal", &body)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -823,8 +864,12 @@ impl ChannelDescriptor for SlackChannel {
                     ctx.bot_token.clone(),
                 ));
                 let summary = format!(
-                    "Slack bot adapter '{}' as @{} (Socket Mode)",
-                    ctx.channel_name, ctx.bot_username
+                    "{} (Socket Mode)",
+                    crate::channels::registry::adapter_summary(
+                        "Slack",
+                        &ctx.channel_name,
+                        &ctx.bot_username
+                    )
                 );
                 let model = ctx.model.clone();
                 ChannelRuntime::new(
@@ -1319,17 +1364,21 @@ fn apply_assistant_thread(event: &mut SlackEvent) {
 
 /// Translate a Slack event into the channel-neutral inbound message.
 ///
-/// Returns `None` for a channel outside the allow-list and for channel
-/// chatter that does not address the bot: unlike other channels, Slack keeps
-/// unaddressed messages out of the chat history. The exception is
-/// `capture_unmentioned_images`, which lets an unmentioned channel message
-/// with files through as if it were addressed.
+/// Returns `None` for a channel outside the allow-list (a direct message is
+/// never a channel, so the list does not apply to it). Channel chatter that
+/// does not address the bot goes to the pipeline unaddressed: it is stored,
+/// so the bot can catch up when it is mentioned later, and not answered.
+/// `capture_unmentioned_images` lets an unmentioned channel message with
+/// files through as if it were addressed.
 fn translate_slack_event(
     runtime: &SlackRuntimeContext,
     bot_user_id: &str,
     event: &SlackEvent,
 ) -> Option<InboundMessage> {
-    if !runtime.allowed_channels.is_empty() && !runtime.allowed_channels.contains(&event.channel) {
+    if !event.is_dm
+        && !runtime.allowed_channels.is_empty()
+        && !runtime.allowed_channels.contains(&event.channel)
+    {
         return None;
     }
 
@@ -1337,9 +1386,6 @@ fn translate_slack_event(
         event.is_dm || event.is_app_mention || event.text.contains(&format!("<@{bot_user_id}>"));
     let is_slash = is_slash_command(&event.text);
     let captured = runtime.capture_unmentioned_images && !event.files.is_empty() && !event.is_dm;
-    if !mentioned && !is_slash && !captured {
-        return None;
-    }
 
     let thread_ts = event.thread_ts.as_deref();
     Some(InboundMessage {
@@ -1376,7 +1422,8 @@ async fn attach_slack_media(
     event: &SlackEvent,
     inbound: &mut InboundMessage,
 ) {
-    if event.files.is_empty() || is_slash_command(&inbound.text) {
+    // Files are only fetched for a message the bot will answer.
+    if event.files.is_empty() || !inbound.addressed || is_slash_command(&inbound.text) {
         return;
     }
     if let Some(text) = maybe_inject_slack_audio_transcripts(
@@ -1629,9 +1676,11 @@ mod tests {
     }
 
     #[test]
-    fn translate_drops_unaddressed_channel_chatter() {
+    fn translate_passes_channel_chatter_unaddressed() {
+        // Stored for catch-up, never answered.
         let event = parsed(&channel_event("lunch?"));
-        assert!(translate_slack_event(&runtime(), "UBOT", &event).is_none());
+        let msg = translate_slack_event(&runtime(), "UBOT", &event).expect("inbound");
+        assert!(!msg.addressed);
 
         // An unmentioned slash command goes to the pipeline unaddressed, so
         // `allow_group_slash_without_mention` decides.
@@ -1645,7 +1694,8 @@ mod tests {
         let mut event = channel_event("look at this");
         event["files"] = serde_json::json!([{"mimetype": "image/png"}]);
         let event = parsed(&event);
-        assert!(translate_slack_event(&runtime(), "UBOT", &event).is_none());
+        let msg = translate_slack_event(&runtime(), "UBOT", &event).expect("inbound");
+        assert!(!msg.addressed);
 
         let mut capturing = runtime();
         capturing.capture_unmentioned_images = true;
@@ -1653,7 +1703,8 @@ mod tests {
         assert!(msg.addressed);
         // Without files there is nothing to capture.
         let plain = parsed(&channel_event("lunch?"));
-        assert!(translate_slack_event(&capturing, "UBOT", &plain).is_none());
+        let msg = translate_slack_event(&capturing, "UBOT", &plain).expect("inbound");
+        assert!(!msg.addressed);
     }
 
     #[test]
@@ -1662,6 +1713,11 @@ mod tests {
         let mut limited = runtime();
         limited.allowed_channels = vec!["C999".to_string()];
         assert!(translate_slack_event(&limited, "UBOT", &event).is_none());
+        // A direct message is not a channel: the list never drops it.
+        let mut dm = channel_event("hi");
+        dm["channel"] = "D999".into();
+        dm["channel_type"] = "im".into();
+        assert!(translate_slack_event(&limited, "UBOT", &parsed(&dm)).is_some());
         limited.allowed_channels.push("C111".to_string());
         assert!(translate_slack_event(&limited, "UBOT", &event).is_some());
     }
@@ -2002,5 +2058,113 @@ inbound_image_max_mb: 0
             extract_assistant_event_channel_user(&event),
             Some(("D123".to_string(), "U456".to_string()))
         );
+    }
+    /// A stand-in Slack Web API for the three upload calls.
+    async fn upload_stand_in() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) {
+        use axum::routing::{get, post};
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+        let seen: Seen = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let upload_url = format!("{base}/upload/F123");
+        let app = axum::Router::new()
+            .route(
+                "/api/files.getUploadURLExternal",
+                get({
+                    let seen = seen.clone();
+                    move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                        let seen = seen.clone();
+                        let upload_url = upload_url.clone();
+                        async move {
+                            seen.lock()
+                                .unwrap()
+                                .push(("ticket".into(), q.unwrap_or_default()));
+                            axum::Json(serde_json::json!({
+                                "ok": true, "upload_url": upload_url, "file_id": "F123"
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/upload/F123",
+                post({
+                    let seen = seen.clone();
+                    move |body: String| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(("bytes".into(), body));
+                            "OK"
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/files.completeUploadExternal",
+                post({
+                    let seen = seen.clone();
+                    move |body: String| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(("complete".into(), body));
+                            axum::Json(serde_json::json!({ "ok": true }))
+                        }
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("{base}/api"), seen)
+    }
+
+    #[tokio::test]
+    async fn an_attachment_goes_through_the_external_upload_calls() {
+        let (api_base, seen) = upload_stand_in().await;
+        let mut adapter = SlackAdapter::new("slack".into(), "xoxb-test".into());
+        adapter.api_base = api_base;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hello.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        adapter
+            .send_attachment("C1:1700000000.000100", &file, Some("a note"))
+            .await
+            .expect("upload");
+
+        let seen = seen.lock().unwrap().clone();
+        let steps: Vec<&str> = seen.iter().map(|(step, _)| step.as_str()).collect();
+        assert_eq!(steps, ["ticket", "bytes", "complete"]);
+        assert!(seen[0].1.contains("filename=hello.txt"), "{}", seen[0].1);
+        assert!(seen[0].1.contains("length=5"), "{}", seen[0].1);
+        assert_eq!(seen[1].1, "hello");
+        let complete: serde_json::Value = serde_json::from_str(&seen[2].1).unwrap();
+        assert_eq!(complete["files"][0]["id"], "F123");
+        assert_eq!(complete["files"][0]["title"], "hello.txt");
+        assert_eq!(complete["channel_id"], "C1");
+        assert_eq!(complete["thread_ts"], "1700000000.000100");
+        assert_eq!(complete["initial_comment"], "a note");
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_refused_before_any_call() {
+        let (api_base, seen) = upload_stand_in().await;
+        let mut adapter = SlackAdapter::new("slack".into(), "xoxb-test".into());
+        adapter.api_base = api_base;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("empty.txt");
+        std::fs::write(&file, "").unwrap();
+
+        let err = adapter
+            .send_attachment("C1", &file, None)
+            .await
+            .expect_err("empty file");
+        assert!(err.contains("empty file"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

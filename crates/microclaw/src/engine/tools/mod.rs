@@ -25,6 +25,7 @@ pub mod knowledge_graph;
 pub mod learning_tracks;
 pub mod mcp;
 pub mod memory;
+pub mod onboarding;
 pub mod osv_check;
 pub mod read_file;
 #[cfg(feature = "document-tools")]
@@ -354,16 +355,19 @@ impl ToolRegistry {
             Box::new(time_math::GetCurrentTimeTool::new(config.timezone.clone())),
             Box::new(time_math::CompareTimeTool::new(config.timezone.clone())),
             Box::new(time_math::CalculateTool::new()),
-            Box::new(send_message::SendMessageTool::new(
-                channel_registry.clone(),
-                db.clone(),
-                if config.bot_username.trim().is_empty() {
-                    "bot".to_string()
-                } else {
-                    config.bot_username.clone()
-                },
-                config.bot_username_overrides(),
-            )),
+            Box::new(
+                send_message::SendMessageTool::new(
+                    channel_registry.clone(),
+                    db.clone(),
+                    if config.bot_username.trim().is_empty() {
+                        "bot".to_string()
+                    } else {
+                        config.bot_username.clone()
+                    },
+                    config.bot_username_overrides(),
+                )
+                .with_working_dir(&config.working_dir, config.working_dir_isolation),
+            ),
             Box::new(a2a::A2AListPeersTool::new(config)),
             Box::new(a2a::A2ASendTool::new(config)),
             Box::new(schedule::ScheduleTaskTool::new(
@@ -423,6 +427,7 @@ impl ToolRegistry {
                 db.clone(),
                 channel_registry.clone(),
             )),
+            Box::new(subagents::SubagentsMergeTool::new(config, db.clone())),
             Box::new(subagents::SubagentsOrchestrateTool::new(
                 config,
                 db.clone(),
@@ -465,6 +470,7 @@ impl ToolRegistry {
                 memory_backend.clone(),
             )),
             Box::new(agenda::AgendaTool::new(db.clone())),
+            Box::new(onboarding::CompleteOnboardingTool::with_config(config)),
             Box::new(knowledge_graph::KnowledgeGraphQueryTool::new(db.clone())),
             Box::new(knowledge_graph::KnowledgeGraphAddTool::new(db.clone())),
             Box::new(session_search::SessionSearchTool::new(db.clone())),
@@ -905,10 +911,33 @@ impl ToolRegistry {
     pub async fn execute_with_auth(
         &self,
         name: &str,
-        input: serde_json::Value,
+        mut input: serde_json::Value,
         auth: &ToolAuthContext,
     ) -> ToolResult {
         let started = std::time::Instant::now();
+        if name == "bash" {
+            // Only the registry decides whether the chat turned the sandbox
+            // off; a value the model wrote is dropped.
+            if let Some(obj) = input.as_object_mut() {
+                obj.remove(bash::CHAT_SANDBOX_OFF_KEY);
+                if let Some(db) = self.audit_db.clone() {
+                    let key = bash::chat_sandbox_key(auth.caller_chat_id);
+                    let off = crate::engine::internal::storage::db::call_blocking(db, move |db| {
+                        db.get_runtime_meta(&key)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v == "off");
+                    if off {
+                        obj.insert(
+                            bash::CHAT_SANDBOX_OFF_KEY.into(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
+                }
+            }
+        }
         let approved = input
             .get(crate::engine::internal::tool_runtime::runtime::HIGH_RISK_APPROVED_KEY)
             .and_then(|v| v.as_bool())
@@ -929,7 +958,27 @@ impl ToolRegistry {
             );
             ToolResult::error(operator_refusal(name)).with_error_type("operator_required")
         } else {
-            self.execute_with_auth_checked(name, input, auth).await
+            // A bug inside one tool must not end the whole turn: a panic becomes
+            // a tool error the model can see and work around.
+            use futures_util::FutureExt;
+            match std::panic::AssertUnwindSafe(self.execute_with_auth_checked(name, input, auth))
+                .catch_unwind()
+                .await
+            {
+                Ok(result) => result,
+                Err(payload) => {
+                    let message = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".into());
+                    tracing::error!(tool = name, chat_id = auth.caller_chat_id, %message, "Tool panicked");
+                    ToolResult::error(format!(
+                        "Tool `{name}` failed with an internal error. Do not retry it unchanged."
+                    ))
+                    .with_error_type("tool_panicked")
+                }
+            }
         };
         if self.config.tool_audit.enabled {
             if let Some(db) = self.audit_db.clone() {
@@ -2229,7 +2278,7 @@ tools:
             })],
         };
         let auth = ToolAuthContext {
-            caller_channel: "feishu".into(),
+            caller_channel: "discord".into(),
             caller_chat_id: 8009499081,
             principal: "main".into(),
             control_chat_ids: vec![],
@@ -2266,7 +2315,7 @@ tools:
             })],
         };
         let auth = ToolAuthContext {
-            caller_channel: "feishu".into(),
+            caller_channel: "discord".into(),
             caller_chat_id: 8009499081,
             principal: "main".into(),
             control_chat_ids: vec![],

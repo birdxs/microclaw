@@ -172,7 +172,7 @@ async fn deliver_scheduler_message_with_backoff(
     }
 }
 
-async fn run_due_tasks(state: &Arc<AppState>) {
+pub(crate) async fn run_due_tasks(state: &Arc<AppState>) {
     let now = Utc::now().to_rfc3339();
     let now_for_claim = now.clone();
     let tasks = match call_blocking(state.db.clone(), move |db| {
@@ -535,6 +535,62 @@ async fn run_exec_task(
     deliver_run_output(state, task, routing, &text).await
 }
 
+/// What a finished run sent: the texts successful `send_message` calls put
+/// into `chat_id` (a call to another chat is not a repeat of this chat's
+/// reply) and the model's own final text.
+fn run_send_summary(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent_engine::AgentEvent>,
+    chat_id: i64,
+) -> crate::channels::event_tap::EventTapResult {
+    use crate::agent_engine::AgentEvent;
+    let mut calls = HashMap::new();
+    let mut sent = Vec::new();
+    let mut final_text = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            AgentEvent::ToolStart {
+                call_id,
+                name,
+                input,
+                ..
+            } if name == "send_message" => {
+                let same_chat = input
+                    .get("chat_id")
+                    .and_then(|v| v.as_i64())
+                    .is_none_or(|target| target == chat_id);
+                let text = input
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .filter(|text| !text.trim().is_empty());
+                if let (true, Some(text)) = (same_chat, text) {
+                    calls.insert(call_id, text.to_string());
+                }
+            }
+            AgentEvent::ToolResult {
+                call_id, is_error, ..
+            } => {
+                if let Some(text) = calls.remove(&call_id) {
+                    if !is_error {
+                        sent.push(text);
+                    }
+                }
+            }
+            AgentEvent::FinalResponse { text } => final_text = Some(text),
+            _ => {}
+        }
+    }
+    crate::channels::event_tap::EventTapResult {
+        used_send_message_tool: !sent.is_empty(),
+        sent_texts: sent,
+        final_text,
+        ..Default::default()
+    }
+}
+
+/// How long a scheduled run waits for a turn already running in its chat.
+/// Kept short: the scheduler tick waits for its runs.
+const TASK_TURN_WAIT: Duration = Duration::from_secs(600);
+
 /// Run an agent task: one LLM turn over the stored prompt, bounded by a
 /// wall-clock timeout, verified against its completion contract, then
 /// delivered. Failures are returned, not posted: the caller sends one
@@ -549,10 +605,22 @@ async fn run_agent_task(
     // the task's creator (`operators`) and counts against the per-task-run
     // budget.
     let actor = task_actor(state, task, &routing.channel_name).await;
-    let turn_guard = state
+    let Some(turn_guard) = state
         .chat_turn_queue
-        .acquire(&routing.channel_name, task.chat_id)
-        .await;
+        .acquire_within(&routing.channel_name, task.chat_id, TASK_TURN_WAIT)
+        .await
+    else {
+        // Running next to the chat's own turn would overwrite its session.
+        let reason = "the chat was busy with another turn for 10 minutes, so the run did not start";
+        warn!("Scheduler: task #{} skipped: {reason}", task.id);
+        return TaskRunResult {
+            success: false,
+            summary: Some(reason.to_string()),
+            error: Some(reason.to_string()),
+            delivery_status: "none",
+            delivery_id: None,
+        };
+    };
     let usage_watermark = microclaw::engine::budget::usage_watermark(state.db.clone()).await;
     let scope = microclaw::engine::turn_scope::enter(
         &routing.channel_name,
@@ -564,6 +632,10 @@ async fn run_agent_task(
             ..Default::default()
         },
     );
+    // The run's events are kept to learn what `send_message` already put
+    // into the chat (read after the run; nothing consumes them meanwhile).
+    let (event_tx, mut event_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::agent_engine::AgentEvent>();
     let mut agent_future = Box::pin(crate::agent_engine::run_agent_turn(
         state,
         crate::agent_engine::AgentTurn::new(AgentRequestContext {
@@ -573,7 +645,8 @@ async fn run_agent_task(
         })
         .override_prompt(Some(&task.prompt))
         .experience_run_id(Some(experience_run_id.to_string()))
-        .turn_guard(turn_guard),
+        .events(Some(&event_tx))
+        .turn_guard(Some(turn_guard)),
     ));
     let timeout = Duration::from_secs(SCHEDULED_TASK_TIMEOUT_SECS);
     match tokio::time::timeout(timeout, &mut agent_future).await {
@@ -647,6 +720,11 @@ async fn run_agent_task(
             // (bounded retry) instead of being recorded as done.
             let (response, contract_failed) =
                 verify_task_contract(state, task, routing, experience_run_id, response).await;
+            // What `send_message` already put into the chat during the run.
+            // A crisis reply or first-contact notice in front of a repeated
+            // answer is still delivered.
+            let sent = run_send_summary(&mut event_rx, task.chat_id);
+            let response = sent.without_repeated_answer(response);
             if response.starts_with(crate::agent_engine::TOKEN_BUDGET_REFUSAL_PREFIX) {
                 // Budget-refused turn: don't deliver the canned notice to the
                 // chat; record it in the run history instead.
@@ -661,9 +739,20 @@ async fn run_agent_task(
                     delivery_status: "none",
                     delivery_id: None,
                 }
+            } else if response == microclaw::engine::run_control::STOPPED_TEXT {
+                // `/stop` ended the run and has answered in the chat.
+                info!("Scheduler: task #{} was stopped from the chat", task.id);
+                TaskRunResult {
+                    success: true,
+                    summary: Some("stopped from the chat".to_string()),
+                    error: None,
+                    delivery_status: "none",
+                    delivery_id: None,
+                }
             } else if contract_failed {
                 // The evidence goes into the run record and the (rate-limited)
                 // failure notice rather than into the chat on every run.
+                crate::task_notify::note_withheld_task_reply(state, task.id, task.chat_id).await;
                 let summary_end = floor_char_boundary(&response, 200);
                 TaskRunResult {
                     success: false,
@@ -673,6 +762,19 @@ async fn run_agent_task(
                     )),
                     error: Some(format!("completion contract failed: {response}")),
                     delivery_status: "none",
+                    delivery_id: None,
+                }
+            } else if !response.is_empty() && sent.final_reply_repeats_sent_text(&response) {
+                // `send_message` already delivered this text during the run.
+                info!(
+                    "Scheduler: task #{} final text repeats what send_message delivered; not sending it again",
+                    task.id
+                );
+                TaskRunResult {
+                    success: true,
+                    summary: Some(clip_summary(&response)),
+                    error: None,
+                    delivery_status: "delivered",
                     delivery_id: None,
                 }
             } else if !response.is_empty() {
@@ -1306,41 +1408,11 @@ async fn run_task_standup(
     }
 }
 
-/// Proactive long-silence check-in: after a chat has been quiet for a while,
-/// let the agent reach out IF it has something genuinely useful to say.
-/// OFF by default — outward-facing and uses an LLM call per idle chat.
-pub fn spawn_idle_checkin(state: Arc<AppState>) {
-    if !state.config.idle_checkin.enabled {
-        return;
-    }
-    crate::supervision::spawn_supervised("idle_checkin", move || {
-        let state = state.clone();
-        async move {
-            info!(
-                "Idle check-in started (idle_hours={}, min_interval_hours={})",
-                state.config.idle_checkin.idle_hours, state.config.idle_checkin.min_interval_hours
-            );
-            let mut last_checkin: HashMap<i64, Instant> = HashMap::new();
-            let mut ticker = tokio::time::interval(Duration::from_secs(1800));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                run_idle_checkin(&state, &mut last_checkin).await;
-            }
-        }
-    });
-}
-
 /// SKIP contract appended to every proactive prompt. One copy — the sentinel
 /// wording and the parser in [`proactive_deliverable`] must stay in sync.
 const PROACTIVE_SKIP_CONTRACT: &str = "\n- Otherwise, reply with exactly: SKIP\n\
 Do not invent reasons to message; silence is the right default. Do not use the send_message tool — just \
 return the message text, or SKIP.";
-
-const IDLE_CHECKIN_PROMPT_BODY: &str = "[Proactive idle check-in] This chat has been quiet for a while. \
-Review what you know about this user and any pending follow-ups, due reminders, or promises you made.\n\
-- If — and ONLY if — you have something genuinely useful or kind to say right now (a due follow-up, a \
-relevant update, a gentle nudge on something they asked for), write ONE short, friendly message.";
 
 /// Decide whether a proactive agent reply should be delivered. `None` means
 /// stay silent: empty replies, the SKIP sentinel (tolerating trailing
@@ -1401,63 +1473,6 @@ async fn proactive_turn_and_deliver(
         }
     }
     Ok(())
-}
-
-async fn run_idle_checkin(state: &Arc<AppState>, last_checkin: &mut HashMap<i64, Instant>) {
-    let idle_hours = state.config.idle_checkin.idle_hours.max(1) as i64;
-    let min_interval = Duration::from_secs(
-        state
-            .config
-            .idle_checkin
-            .min_interval_hours
-            .max(1)
-            .saturating_mul(3600),
-    );
-    let cutoff = (Utc::now() - chrono::Duration::hours(idle_hours)).to_rfc3339();
-    let chats =
-        match call_blocking(state.db.clone(), move |db| db.list_idle_chats(&cutoff, 100)).await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("idle check-in: failed to list idle chats: {e}");
-                return;
-            }
-        };
-
-    for chat_id in chats {
-        // Respect the per-chat min interval.
-        if let Some(t) = last_checkin.get(&chat_id) {
-            if t.elapsed() < min_interval {
-                continue;
-            }
-        }
-        // Skip chats with active background work — they get their own updates.
-        let active = call_blocking(state.db.clone(), move |db| {
-            db.count_active_subagent_runs_for_chat(chat_id)
-        })
-        .await
-        .unwrap_or(0);
-        if active > 0 {
-            continue;
-        }
-
-        let routing = match get_chat_routing(&state.channel_registry, state.db.clone(), chat_id)
-            .await
-            .ok()
-            .flatten()
-        {
-            Some(r) => r,
-            None => continue,
-        };
-
-        let prompt = format!("{IDLE_CHECKIN_PROMPT_BODY}{PROACTIVE_SKIP_CONTRACT}");
-        if let Err(e) =
-            proactive_turn_and_deliver(state, &routing, chat_id, &prompt, "idle check-in").await
-        {
-            warn!("idle check-in: agent run failed for chat {chat_id}: {e}");
-        }
-        // Mark as checked-in regardless of outcome, so we don't retry every tick.
-        last_checkin.insert(chat_id, Instant::now());
-    }
 }
 
 /// OpenClaw-style proactive heartbeat: every `interval_mins`, read each
@@ -1726,131 +1741,6 @@ async fn run_memory_consolidation(state: &Arc<AppState>, last_run: &mut HashMap<
                 "Sleep-time consolidation: archived {} duplicate memories in chat {}",
                 archived, chat_id
             );
-        }
-    }
-}
-
-/// "Inner thoughts" interjection: in an active group chat where the bot wasn't
-/// addressed, occasionally evaluate whether it has something genuinely worth
-/// saying and, if so, chime in once. OFF by default — outward-facing and uses
-/// an LLM call per evaluation.
-pub fn spawn_interjection(state: Arc<AppState>) {
-    if !state.config.interjection.enabled {
-        return;
-    }
-    crate::supervision::spawn_supervised("interjection", move || {
-        let state = state.clone();
-        async move {
-            info!(
-                "Interjection started (min_interval_secs={}, lookback_mins={})",
-                state.config.interjection.min_interval_secs,
-                state.config.interjection.lookback_mins
-            );
-            let mut last_interjection: HashMap<i64, Instant> = HashMap::new();
-            let mut ticker = tokio::time::interval(Duration::from_secs(120));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                run_interjection(&state, &mut last_interjection).await;
-            }
-        }
-    });
-}
-
-const INTERJECTION_PROMPT: &str =
-    "[Group interjection check] You were NOT addressed in this group, \
-but the recent conversation is visible to you.\n\
-- Only if you have something genuinely valuable, welcome, and on-topic to add (a useful fact, a \
-correction of a clear factual error, a helpful pointer), write ONE short message that fits in \
-naturally.\n\
-- Otherwise — which is most of the time — reply with exactly: SKIP\n\
-Do not butt in, do not police the conversation, do not restate what others said. When in doubt, \
-SKIP. Do not use the send_message tool — just return the message, or SKIP.";
-
-async fn run_interjection(state: &Arc<AppState>, last_interjection: &mut HashMap<i64, Instant>) {
-    let min_interval = Duration::from_secs(state.config.interjection.min_interval_secs.max(60));
-    let lookback = state.config.interjection.lookback_mins.max(1) as i64;
-    let since = (Utc::now() - chrono::Duration::minutes(lookback)).to_rfc3339();
-    let chats = match call_blocking(state.db.clone(), move |db| {
-        db.get_active_chat_ids_since(&since)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            warn!("interjection: failed to list active chats: {e}");
-            return;
-        }
-    };
-
-    for chat_id in chats {
-        if let Some(t) = last_interjection.get(&chat_id) {
-            if t.elapsed() < min_interval {
-                continue;
-            }
-        }
-
-        let routing = match get_chat_routing(&state.channel_registry, state.db.clone(), chat_id)
-            .await
-            .ok()
-            .flatten()
-        {
-            Some(r) => r,
-            None => continue,
-        };
-        // Interjection only makes sense in group conversations.
-        if !matches!(routing.conversation, ConversationKind::Group) {
-            continue;
-        }
-
-        // Only consider chats with messages the bot hasn't responded to yet.
-        let pending = call_blocking(state.db.clone(), move |db| {
-            db.get_messages_since_last_bot_response(chat_id, 50, 50)
-        })
-        .await
-        .unwrap_or_default();
-        if !pending.iter().any(|m| !m.is_from_bot) {
-            continue;
-        }
-
-        let response = match process_with_agent(
-            state,
-            AgentRequestContext {
-                caller_channel: &routing.channel_name,
-                chat_id,
-                chat_type: routing.conversation.as_agent_chat_type(),
-            },
-            Some(INTERJECTION_PROMPT),
-            None,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("interjection: agent run failed for chat {chat_id}: {e}");
-                last_interjection.insert(chat_id, Instant::now());
-                continue;
-            }
-        };
-
-        // Mark regardless so we don't re-evaluate every tick.
-        last_interjection.insert(chat_id, Instant::now());
-
-        let Some(reply) = proactive_deliverable(&response) else {
-            continue;
-        };
-
-        let bot_username = state.config.bot_username_for_channel(&routing.channel_name);
-        if let Err(e) = deliver_and_store_bot_message(
-            &state.channel_registry,
-            state.db.clone(),
-            &bot_username,
-            chat_id,
-            reply,
-        )
-        .await
-        {
-            warn!("interjection: delivery failed for chat {chat_id}: {e}");
         }
     }
 }
@@ -2438,20 +2328,15 @@ async fn reflect_for_chat(state: &Arc<AppState>, chat_id: i64) {
     }
 
     if state.memory_backend.should_pause_reflector_writes() {
-        let snapshot = state.memory_backend.provider_health_snapshot();
+        let snapshot = state.memory_backend.health();
         warn!(
-            "Reflector: pausing background memory writes for chat {} because external memory provider is unhealthy; consecutive_failures={} startup_probe_ok={:?}",
-            chat_id,
-            snapshot.consecutive_primary_failures,
-            snapshot.startup_probe_ok
+            "Reflector: pausing background memory writes for chat {} because the memory store ({}) is failing; consecutive_failures={}",
+            chat_id, snapshot.backend, snapshot.consecutive_failures
         );
         let finished_at = Utc::now().to_rfc3339();
         let pause_reason = format!(
-            "reflector paused: external memory provider unhealthy; last_fallback={}",
-            snapshot
-                .last_fallback_reason
-                .as_deref()
-                .unwrap_or("unknown")
+            "reflector paused: memory store unavailable; last_error={}",
+            snapshot.last_error.as_deref().unwrap_or("unknown")
         );
         let skipped_count = extracted.len() + kg_triples.len();
         let _ = call_blocking(state.db.clone(), move |db| {

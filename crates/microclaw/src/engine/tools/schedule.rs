@@ -59,6 +59,53 @@ fn parse_once_schedule_value(
     )
 }
 
+/// Models write the day-of-week field the standard cron way (0 or 7 = Sunday,
+/// 1 = Monday … 6 = Saturday), but the `cron` crate counts 1 = Sunday … 7 =
+/// Saturday, so `* * 1` silently meant Sunday and `* * 0` was refused. Numbers in
+/// that field are read the standard way and rewritten as day names, which both
+/// agree on. Steps after `/` stay numbers; anything unusual is left as it is.
+fn standard_cron_dow(cron_expr: &str) -> String {
+    const NAMES: [&str; 8] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
+    let mut fields: Vec<String> = cron_expr.split_whitespace().map(str::to_string).collect();
+    if fields.len() < 6 {
+        return cron_expr.to_string();
+    }
+    let dow = &fields[5];
+    if !dow.chars().any(|c| c.is_ascii_digit()) {
+        return cron_expr.to_string();
+    }
+    let rewrite = |token: &str| -> Option<String> {
+        let (range, step) = match token.split_once('/') {
+            Some((r, s)) => (r, Some(s)),
+            None => (token, None),
+        };
+        let range = if range == "*" {
+            range.to_string()
+        } else {
+            range
+                .split('-')
+                .map(|d| match d.parse::<usize>() {
+                    Ok(n) if n <= 7 => Some(NAMES[n].to_string()),
+                    Ok(_) => None,
+                    Err(_) => Some(d.to_string()),
+                })
+                .collect::<Option<Vec<_>>>()?
+                .join("-")
+        };
+        Some(match step {
+            Some(s) => format!("{range}/{s}"),
+            None => range,
+        })
+    };
+    match dow.split(',').map(rewrite).collect::<Option<Vec<_>>>() {
+        Some(parts) => {
+            fields[5] = parts.join(",");
+            fields.join(" ")
+        }
+        None => cron_expr.to_string(),
+    }
+}
+
 fn parse_cron_fields(cron_expr: &str) -> Vec<&str> {
     cron_expr.split_whitespace().collect()
 }
@@ -242,7 +289,7 @@ impl Tool for ScheduleTaskTool {
                     },
                     "schedule_value": {
                         "type": "string",
-                        "description": "cron: 6-field expression (e.g. '0 */5 * * * *'); once: ISO 8601 timestamp; random: a duration window like '2h..3d', '30m..4h', or '1d..2mo' (units s/m/h/d/w/mo; window between 1 minute and 366 days)"
+                        "description": "cron: 6-field expression (e.g. '0 */5 * * * *'; day of week as in standard cron, 0 or 7 = Sunday, 1 = Monday, or names like MON-FRI); once: ISO 8601 timestamp; random: a duration window like '2h..3d', '30m..4h', or '1d..2mo' (units s/m/h/d/w/mo; window between 1 minute and 366 days)"
                     },
                     "timezone": {
                         "type": "string",
@@ -323,6 +370,13 @@ impl Tool for ScheduleTaskTool {
         let schedule_value = match input.get("schedule_value").and_then(|v| v.as_str()) {
             Some(v) => v,
             None => return ToolResult::error("Missing required parameter: schedule_value".into()),
+        };
+        let cron_value;
+        let schedule_value = if schedule_type == "cron" {
+            cron_value = standard_cron_dow(schedule_value);
+            cron_value.as_str()
+        } else {
+            schedule_value
         };
         // Default: the chat's own timezone, else the server's. An explicit
         // timezone in a chat without one is remembered for the chat, so the
@@ -450,6 +504,12 @@ impl Tool for ScheduleTaskTool {
                 };
                 let mut message =
                     format!("Task #{id} scheduled (tz: {tz_name}). Next run: {next_run}");
+                // The model tells the user when it fires; give it the local
+                // date and weekday so it does not convert from UTC itself
+                // (late in the evening the UTC date is already tomorrow).
+                if let Some(local) = local_time_label(&next_run, tz_name) {
+                    message.push_str(&format!(" ({local} local time)"));
+                }
                 if let Some(tz) = &saved_chat_tz {
                     message.push_str(&format!(
                         "\n{tz} is now this chat's timezone (the user can change it with /timezone)."
@@ -558,6 +618,15 @@ impl Tool for ListTasksTool {
                             .unwrap_or_default()
                     } else {
                         String::new()
+                    };
+                    // The run that is listing its own task must not take it
+                    // for missing or broken and schedule a replacement.
+                    let countdown = if t.status == "running" {
+                        " (a run of this task is in progress right now; \
+                         it stays scheduled, do not create it again)"
+                            .to_string()
+                    } else {
+                        countdown
                     };
                     let mut lifecycle = String::new();
                     match t.max_runs {
@@ -716,6 +785,11 @@ impl Tool for ResumeTaskTool {
             return ToolResult::error(e);
         }
 
+        if task.status == "running" {
+            return ToolResult::success(format!(
+                "Task #{task_id} is running right now and stays scheduled; nothing to resume."
+            ));
+        }
         match call_blocking(self.db.clone(), move |db| {
             db.update_task_status(task_id, "active")
         })
@@ -1116,9 +1190,37 @@ impl Tool for GetTaskHistoryTool {
     }
 }
 
+/// `2026-12-03 12:00 Thursday` for an RFC 3339 instant in `tz`, or `None`
+/// when either does not parse.
+fn local_time_label(instant: &str, tz: &str) -> Option<String> {
+    let tz: chrono_tz::Tz = tz.parse().ok()?;
+    let at = chrono::DateTime::parse_from_rfc3339(instant).ok()?;
+    Some(
+        at.with_timezone(&tz)
+            .format("%Y-%m-%d %H:%M %A")
+            .to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_time_label_uses_the_task_timezone_date() {
+        // 20:00 UTC on Dec 3 is noon on Dec 3 in Los Angeles; at 23:45 local
+        // on Dec 2 the UTC date already reads Dec 3, which misled a model
+        // into calling it "12/4".
+        assert_eq!(
+            local_time_label("2026-12-03T20:00:00+00:00", "America/Los_Angeles").as_deref(),
+            Some("2026-12-03 12:00 Thursday")
+        );
+        assert_eq!(local_time_label("not a time", "UTC"), None);
+        assert_eq!(
+            local_time_label("2026-12-03T20:00:00+00:00", "Mars/Base"),
+            None
+        );
+    }
     use crate::engine::internal::channels::channel::ConversationKind;
     use crate::engine::internal::channels::channel_adapter::ChannelAdapter;
     use crate::engine::internal::channels::channel_adapter::ChannelRegistry;
@@ -1180,6 +1282,27 @@ mod tests {
     fn test_compute_next_run_with_timezone() {
         let result = compute_next_run("0 */5 * * * *", "US/Eastern");
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn standard_cron_dow_reads_numbers_the_standard_way() {
+        assert_eq!(standard_cron_dow("0 0 21 * * 0"), "0 0 21 * * SUN");
+        assert_eq!(standard_cron_dow("0 0 21 * * 7"), "0 0 21 * * SUN");
+        assert_eq!(standard_cron_dow("0 0 9 * * 1-5"), "0 0 9 * * MON-FRI");
+        assert_eq!(
+            standard_cron_dow("0 0 9 * * 1,3,5"),
+            "0 0 9 * * MON,WED,FRI"
+        );
+        assert_eq!(standard_cron_dow("0 0 9 * * */2"), "0 0 9 * * */2");
+        assert_eq!(standard_cron_dow("0 0 9 * * MON"), "0 0 9 * * MON");
+        assert_eq!(standard_cron_dow("0 30 19 * * *"), "0 30 19 * * *");
+        // Sunday 2026-12-06 is the next Sunday after Saturday 2026-12-05.
+        let next = compute_next_run(&standard_cron_dow("0 0 21 * * 0"), "UTC").unwrap();
+        let day = chrono::DateTime::parse_from_rfc3339(&next).unwrap();
+        assert_eq!(chrono::Datelike::weekday(&day), chrono::Weekday::Sun);
+        let next = compute_next_run(&standard_cron_dow("0 0 21 * * 1"), "UTC").unwrap();
+        let day = chrono::DateTime::parse_from_rfc3339(&next).unwrap();
+        assert_eq!(chrono::Datelike::weekday(&day), chrono::Weekday::Mon);
     }
 
     #[test]

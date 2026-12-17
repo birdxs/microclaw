@@ -19,11 +19,11 @@ pub mod web_channel;
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(all(test, feature = "channel-slack", feature = "channel-discord"))]
+mod outbound_stand_in_tests;
 
 #[cfg(feature = "channel-discord")]
 pub mod discord;
-#[cfg(feature = "channel-feishu")]
-pub mod feishu;
 #[cfg(feature = "channel-slack")]
 pub mod slack;
 #[cfg(feature = "channel-telegram")]
@@ -32,8 +32,6 @@ pub mod telegram;
 pub mod webhook;
 #[cfg(feature = "channel-discord")]
 pub use discord::DiscordAdapter;
-#[cfg(feature = "channel-feishu")]
-pub use feishu::FeishuAdapter;
 #[cfg(feature = "channel-slack")]
 pub use slack::SlackAdapter;
 #[cfg(feature = "channel-telegram")]

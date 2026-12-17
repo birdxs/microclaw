@@ -317,23 +317,9 @@ async fn execute_single_tool(
         };
     }
 
-    // Feishu send_message text restriction
-    let is_feishu_turn = caller_channel.starts_with("feishu") || caller_channel.starts_with("lark");
-    let send_message_has_attachment = input
-        .get("attachment_path")
-        .and_then(|v| v.as_str())
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    if name == "send_message" && is_feishu_turn && !send_message_has_attachment {
-        return ContentBlock::ToolResult {
-            tool_use_id: id.clone(),
-            content: "send_message text replies are disabled for Feishu runtime turns; return the final assistant text directly so channel reaction/text delivery can be handled correctly. If you need to send a file, call send_message with attachment_path.".to_string(),
-            is_error: Some(true),
-        };
-    }
-
     // Before-tool hook
     let mut effective_input = input.clone();
+    crate::engine::internal::tool_runtime::runtime::strip_reserved_input_keys(&mut effective_input);
     if let Ok(hook_outcome) = state
         .hooks
         .run_before_tool(chat_id, caller_channel, iteration, name, &effective_input)
@@ -553,17 +539,10 @@ async fn execute_single_tool(
 
     // Error tracking
     if result.is_error && result.error_type.as_deref() != Some("approval_required") {
-        let suppress = result
-            .error_type
-            .as_deref()
-            .map(|t| t == "feishu_reaction_protocol_text" || t == "feishu_send_message_disabled")
-            .unwrap_or(false);
-        if !suppress {
-            ctx.failed_tools.insert(name.clone());
-            let detail = format_failed_action_for_user(name, &executed_input, &result.content);
-            if ctx.seen_failed_tool_details.insert(detail.clone()) {
-                ctx.failed_tool_details.push(detail);
-            }
+        ctx.failed_tools.insert(name.clone());
+        let detail = format_failed_action_for_user(name, &executed_input, &result.content);
+        if ctx.seen_failed_tool_details.insert(detail.clone()) {
+            ctx.failed_tool_details.push(detail);
         }
         let preview = truncate_for_log(&result.content, 300);
         warn!(
@@ -729,6 +708,9 @@ async fn execute_wave_parallel(
         let call = &calls[idx];
         let name = &call.name;
         let mut effective_input = call.input.clone();
+        crate::engine::internal::tool_runtime::runtime::strip_reserved_input_keys(
+            &mut effective_input,
+        );
 
         if let Some(tx) = event_tx {
             let _ = tx.send(AgentEvent::ToolStart {

@@ -87,13 +87,14 @@
 - 发言阈值随性格外向度和当前情绪变化，有限频和安静时段，默认关闭。
 - **评测**：主动发言的"被嫌烦"比例和有用率，以及每个聊天每天的主动成本。
 
-## 2027 Q1（ZeroClaw 1.0 即 2027-01-27 之前）：SDK 窗口与互通
+## 2027 Q1：SDK 窗口与互通
+
+> 更正（2026-12-02）：此前写的"ZeroClaw 1.0 定于 2027-01-27"在 ZeroClaw 的 README、文档和 milestone 里都查不到出处，不再作为时间依据。SDK 示例、预算、ZeroClaw 对比和 SKILL.md 规范检查已在 1.3.0 交付。
 
 - **SDK 叙事冲刺**：
   - 在 `site/docs` 补一个端到端示例：把可治理的 agent 嵌入 Rust 服务，覆盖自定义工具、ToolGate、审批、预算、ScriptedModel 测试。
   - 写一篇和 ZeroClaw 0.9 crates 的对比说明。
 - **跨渠道身份关联**：把同一个人在 Telegram、Slack、Web 上的 sender key 关联到一个 principal，再评估 Web 控制台的 OIDC 登录。
-- **`microclaw import openclaw|hermes`**：导入 SOUL.md、MEMORY.md、USER.md 和技能；导入的技能默认进 `skill_review` 待审。
 - **SKILL.md**：跟进 agentskills.io 规范（`skills.rs` 已经能加载）。
   - agent 自己写的技能必须经人审。
   - 优先纯指令技能；带脚本的技能只在沙箱里运行，因为它们的漏洞率是普通技能的 2.12 倍。
@@ -101,6 +102,7 @@
 ## 不做 / 暂缓
 
 - 不追渠道数量、原生 App、自建技能市场（ClawHub 的教训）。
+- 不做从 OpenClaw、Hermes 等项目的迁移导入（2026-12-02 决定）：专注做自己的。
 - 暂缓 Hermes 式的 LLM 打分审批：它把风险判断交给了模型，和"风险判断不引入随机性"冲突。
 - 暂缓 ZeroClaw 式的 HMAC 工具回执：现有工具调用审计已经覆盖主要需求。
 - 不默认自动应用自学技能；不声称真实感受；不制造情感依赖。

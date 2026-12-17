@@ -20,8 +20,6 @@ use crate::protocol::llm_types::{
     ContentBlock, Message, MessageContent, ResponseContentBlock, ToolDefinition,
 };
 
-const MAX_SUB_AGENT_ITERATIONS: usize = 16;
-
 /// Internal `sessions_spawn` input key: the caller (`subagents_orchestrate
 /// wait=true`) collects the run's result itself, so it is not reported to the
 /// main agent unless the caller stops waiting first.
@@ -98,12 +96,14 @@ fn subagent_runtime_meta_from_input(input: &serde_json::Value) -> Option<Subagen
     })
 }
 
+/// A child run's token budget. There is no default cap: 0 = unlimited. A
+/// budget exists only when the caller asks for one (`token_budget`) or the
+/// parent run itself has one, in which case the child gets at most what the
+/// parent has left.
 fn compute_child_token_budget(
     requested_budget: Option<i64>,
     parent_budget_remaining: Option<i64>,
-    configured_max: i64,
 ) -> Result<i64, String> {
-    let configured_max = configured_max.clamp(2_000, 2_000_000);
     if let Some(parent_remaining) = parent_budget_remaining {
         if parent_remaining < 2_000 {
             return Err(format!(
@@ -111,11 +111,10 @@ fn compute_child_token_budget(
                 parent_remaining
             ));
         }
-        let desired = requested_budget.unwrap_or((parent_remaining / 2).max(2_000));
-        return Ok(desired.clamp(2_000, parent_remaining.min(configured_max)));
+        let desired = requested_budget.unwrap_or(parent_remaining);
+        return Ok(desired.clamp(2_000, parent_remaining));
     }
-    let desired = requested_budget.unwrap_or(configured_max);
-    Ok(desired.clamp(2_000, configured_max))
+    Ok(requested_budget.map(|b| b.max(2_000)).unwrap_or(0))
 }
 
 /// Name of the synthetic tool a sub-agent calls to return its final structured
@@ -415,6 +414,10 @@ pub(crate) async fn is_cancelled(
     Ok(db_cancel)
 }
 
+/// Internal `sessions_spawn` key: continue the external-agent run a restart
+/// cut off (its run id). Reserved keys never come from a model.
+pub const RESUME_OF_KEY: &str = "__subagent_resume_of";
+
 struct RunSubAgentTaskParams {
     config: Config,
     db: Arc<Database>,
@@ -423,6 +426,7 @@ struct RunSubAgentTaskParams {
     run_id: String,
     runtime: SubagentExecutionRuntime,
     acp_target: Option<ResolvedSubagentAcpTargetConfig>,
+    acp_options: crate::engine::agent_workspace::AcpRunOptions,
     depth: i64,
     run_token_budget: i64,
     task: String,
@@ -434,6 +438,9 @@ struct RunSubAgentTaskParams {
     agent: Option<crate::engine::tools::explore::ProjectAgent>,
     exit_criteria: Vec<crate::engine::completion_contract::ExitCriterion>,
     local_cancel: Arc<AtomicBool>,
+    /// Touched on every model reply and finished tool call; the stall watch
+    /// reads it.
+    progress: crate::engine::alerts::ProgressStamp,
 }
 
 /// Bash-backed runner for `Command` exit criteria: routes through the
@@ -546,6 +553,7 @@ async fn run_sub_agent_task(
         run_id,
         runtime,
         acp_target,
+        acp_options,
         depth,
         run_token_budget,
         task,
@@ -554,6 +562,7 @@ async fn run_sub_agent_task(
         agent,
         exit_criteria,
         local_cancel,
+        progress,
     } = params;
     if matches!(runtime, SubagentExecutionRuntime::Acp) {
         let Some(acp_target) = acp_target else {
@@ -578,6 +587,8 @@ async fn run_sub_agent_task(
                 context: context.clone(),
                 local_cancel: local_cancel.clone(),
                 target: acp_target.clone(),
+                progress: progress.clone(),
+                options: acp_options.clone(),
             },
         )
         .await?;
@@ -615,6 +626,8 @@ async fn run_sub_agent_task(
                     context: retry_context,
                     local_cancel,
                     target: acp_target,
+                    progress: progress.clone(),
+                    options: acp_options,
                 },
             )
             .await?;
@@ -634,8 +647,14 @@ async fn run_sub_agent_task(
         return Ok((verdict.annotated, retry_artifact, in_tok, out_tok));
     }
 
-    let llm = crate::engine::llm::create_provider(&config);
+    // A host that supplied its own model (SDK test double, eval harness)
+    // gets it for sub-agent runs too, not a provider built from the config.
+    let llm: Arc<dyn crate::engine::llm::LlmProvider> = match config.embedder.llm.clone() {
+        Some(model) => model,
+        None => Arc::from(crate::engine::llm::create_provider(&config)),
+    };
     let allow_session_tools = depth < config.subagents.max_spawn_depth as i64;
+    let channel_registry_for_alerts = Some(channel_registry.clone());
     let tools = ToolRegistry::new_sub_agent(
         &config,
         db.clone(),
@@ -686,8 +705,14 @@ async fn run_sub_agent_task(
     // sub-agent exactly ONE chance to finish the unmet criteria before the
     // failed result is returned as-is.
     let mut contract_retry_attempted = false;
+    // Stuck-loop guard (same as the main loop): the same tool calls this
+    // many rounds in a row stop the run and raise a `looping` alert.
+    let mut last_tool_use_fingerprint: Option<String> = None;
+    let mut repeated_tool_use_streak = 0usize;
 
-    for _ in 0..MAX_SUB_AGENT_ITERATIONS {
+    // No step limit: the run goes on until it submits a result, is cancelled,
+    // loops, or the stall watch stops it.
+    loop {
         if is_cancelled(db.clone(), &run_id, &local_cancel).await? {
             return Err("cancelled".into());
         }
@@ -696,6 +721,7 @@ async fn run_sub_agent_task(
             .send_message(&system_prompt, messages.clone(), Some(tool_defs.clone()))
             .await
             .map_err(|e| format!("Sub-agent API error: {e}"))?;
+        progress.touch();
 
         if let Some(usage) = &response.usage {
             let input_tokens = i64::from(usage.input_tokens);
@@ -937,6 +963,39 @@ async fn run_sub_agent_task(
                 content: MessageContent::Blocks(assistant_content),
             });
 
+            let fingerprint = crate::engine::agent_engine::tool_use_fingerprint(&response.content);
+            if fingerprint.is_some() && fingerprint == last_tool_use_fingerprint {
+                repeated_tool_use_streak += 1;
+            } else {
+                repeated_tool_use_streak = usize::from(fingerprint.is_some());
+            }
+            last_tool_use_fingerprint = fingerprint;
+            if repeated_tool_use_streak
+                >= crate::engine::agent_engine::MAX_IDENTICAL_TOOL_USE_STREAK
+            {
+                let calls = crate::engine::agent_engine::summarize_tool_uses_for_log(
+                    &response.content,
+                    3,
+                    120,
+                    400,
+                );
+                crate::engine::alerts::raise(
+                    &config,
+                    db.clone(),
+                    channel_registry_for_alerts.as_deref(),
+                    crate::engine::alerts::Alert::looping(
+                        auth_context.caller_chat_id,
+                        Some(&run_id),
+                        repeated_tool_use_streak,
+                        &calls,
+                    ),
+                )
+                .await;
+                return Err(format!(
+                    "looping: repeated the same tool calls {repeated_tool_use_streak} times in a row ({calls})"
+                ));
+            }
+
             let mut tool_results = Vec::new();
             for block in &response.content {
                 if let ResponseContentBlock::ToolUse {
@@ -951,6 +1010,9 @@ async fn run_sub_agent_task(
                     )
                     .await;
                     let mut tool_input = input.clone();
+                    crate::engine::internal::tool_runtime::runtime::strip_reserved_input_keys(
+                        &mut tool_input,
+                    );
                     if let Some(obj) = tool_input.as_object_mut() {
                         let remaining_budget = if run_token_budget > 0 {
                             Some((run_token_budget - input_tokens_sum - output_tokens_sum).max(0))
@@ -975,6 +1037,7 @@ async fn run_sub_agent_task(
                             .execute_with_auth(name, tool_input, &auth_context)
                             .await
                     };
+                    progress.touch();
                     tool_results.push(ContentBlock::ToolResult {
                         tool_use_id: id.clone(),
                         content: result.content,
@@ -1047,8 +1110,6 @@ async fn run_sub_agent_task(
             }
         }
     }
-
-    Err("Sub-agent reached maximum iterations without completing the task.".into())
 }
 
 /// When the last child of a parent finishes, post one consolidated summary of
@@ -1425,6 +1486,19 @@ impl Tool for SessionsSpawnTool {
                         "type": "integer",
                         "description": "Optional token budget cap for this run."
                     },
+                    "files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "ACP runtime, target with a `repo`: the paths this run may change (files, directories or globs, relative to the repository). Each run gets its own git worktree and branch; two runs writing at the same time must declare scopes that do not overlap, and a run without `files` claims the whole repository."
+                    },
+                    "read_only": {
+                        "type": "boolean",
+                        "description": "ACP runtime: a read-only run (review, investigation). The agent may read and analyse; every write or command that needs approval is refused."
+                    },
+                    "review_of": {
+                        "type": "string",
+                        "description": "ACP runtime: review the branch of this finished run (run id or label). The reviewer works read-only in that run's worktree."
+                    },
                     "exit_criteria": {
                         "type": "array",
                         "maxItems": 8,
@@ -1555,14 +1629,11 @@ impl Tool for SessionsSpawnTool {
             .get("token_budget")
             .and_then(|v| v.as_i64())
             .filter(|v| *v > 0);
-        let child_token_budget = match compute_child_token_budget(
-            requested_budget,
-            parent_budget_remaining,
-            self.config.subagents.max_tokens_per_run,
-        ) {
-            Ok(v) => v,
-            Err(e) => return ToolResult::error(e),
-        };
+        let child_token_budget =
+            match compute_child_token_budget(requested_budget, parent_budget_remaining) {
+                Ok(v) => v,
+                Err(e) => return ToolResult::error(e),
+            };
 
         let db_for_count = self.db.clone();
         let active_count = match call_blocking(db_for_count, move |db| {
@@ -1581,28 +1652,6 @@ impl Tool for SessionsSpawnTool {
                 self.config.subagents.max_active_per_chat
             ));
         }
-        if let Some(parent_id) = parent_run_id.as_ref() {
-            let parent_id_for_count = parent_id.clone();
-            let active_children = match call_blocking(self.db.clone(), move |db| {
-                db.count_active_subagent_children(&parent_id_for_count)
-            })
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return ToolResult::error(format!(
-                        "Failed checking active subagent child runs: {e}"
-                    ));
-                }
-            };
-            if active_children as usize >= self.config.subagents.max_children_per_run {
-                return ToolResult::error(format!(
-                    "Too many active child runs for this parent (limit: {})",
-                    self.config.subagents.max_children_per_run
-                ));
-            }
-        }
-
         let agent = match input.get("agent").and_then(|v| v.as_str()).map(str::trim) {
             Some(name) if !name.is_empty() => match self.agents.iter().find(|a| a.name == name) {
                 Some(agent) => Some(agent.clone()),
@@ -1680,6 +1729,78 @@ impl Tool for SessionsSpawnTool {
             }
         };
 
+        // An external agent's workspace: its own git worktree when the
+        // target names a `repo`, a borrowed one for a review, the old one
+        // when a restart cut the run off.
+        let string_list = |key: &str| -> Vec<String> {
+            input
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let wants_workspace = input.get("files").is_some()
+            || input
+                .get("read_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || input.get("review_of").is_some();
+        let prepared = match acp_target.as_ref() {
+            Some(target) => {
+                let request = crate::engine::agent_runs::WorkspaceRequest {
+                    run_id: run_id.clone(),
+                    chat_id,
+                    files: string_list("files"),
+                    read_only: input
+                        .get("read_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    review_of: input
+                        .get("review_of")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string),
+                    resume_of: input
+                        .get(RESUME_OF_KEY)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                };
+                match crate::engine::agent_runs::prepare(
+                    &self.config,
+                    self.db.clone(),
+                    target,
+                    request,
+                )
+                .await
+                {
+                    Ok(prepared) => Some(prepared),
+                    Err(err) => return ToolResult::error(err),
+                }
+            }
+            None if wants_workspace => {
+                return ToolResult::error(
+                    "`files`, `read_only` and `review_of` apply to external agents: add `runtime: \"acp\"`"
+                        .into(),
+                );
+            }
+            None => None,
+        };
+        let workspace_json = prepared.as_ref().and_then(|p| {
+            p.owned.as_ref().map(|w| {
+                json!({
+                    "branch": w.branch,
+                    "worktree": w.worktree,
+                    "files": p.scope,
+                })
+            })
+        });
+
         let subagent_model = model.clone();
         let run_id_for_insert = run_id.clone();
         let task_for_insert = task.clone();
@@ -1739,7 +1860,14 @@ impl Tool for SessionsSpawnTool {
         }
         let agent_async = agent.clone();
         let run_id_async = run_id.clone();
-        let task_async = task.clone();
+        let prepared_async = prepared.clone();
+        let task_for_workspace = task.clone();
+        // The agent is told about its branch and scope; the stored task
+        // stays as the caller wrote it.
+        let task_async = match prepared.as_ref() {
+            Some(p) => format!("{task}{}", crate::engine::agent_runs::prompt_note(p)),
+            None => task.clone(),
+        };
         let context_async = context.clone();
         let specialist_async = specialist.clone();
         let exit_criteria_async = exit_criteria.clone();
@@ -1758,6 +1886,7 @@ impl Tool for SessionsSpawnTool {
         let channel_registry = self.channel_registry.clone();
         let subagent_channel_registry = self.channel_registry.clone();
         let fan_in_channel_registry = self.channel_registry.clone();
+        let alert_channel_registry = self.channel_registry.clone();
         let caller_channel_for_event = auth.caller_channel.clone();
         TASK_RUNTIME.spawn(async move {
             let run_id_for_finish = run_id_async.clone();
@@ -1795,7 +1924,19 @@ impl Tool for SessionsSpawnTool {
             .await;
             log_subagent_event(db.clone(), &run_id_async, "running", None).await;
 
-            let timeout_secs = cfg.subagents.run_timeout_secs;
+            // What an external agent is doing, posted as it changes.
+            let progress_reports = prepared_async.as_ref().and_then(|_| {
+                crate::engine::agent_runs::spawn_progress_reports(
+                    &cfg,
+                    subagent_channel_registry.clone(),
+                    db.clone(),
+                    auth.caller_channel.clone(),
+                    chat_id,
+                    run_id_async.clone(),
+                )
+            });
+            let stall_secs = cfg.subagents.stall_timeout_secs;
+            let progress = crate::engine::alerts::ProgressStamp::new();
             let run_future = run_sub_agent_task(RunSubAgentTaskParams {
                 config: cfg.clone(),
                 db: db.clone(),
@@ -1804,6 +1945,10 @@ impl Tool for SessionsSpawnTool {
                 run_id: run_id_async.clone(),
                 runtime: execution_runtime,
                 acp_target,
+                acp_options: prepared_async
+                    .as_ref()
+                    .map(|p| p.options.clone())
+                    .unwrap_or_default(),
                 depth: child_depth,
                 run_token_budget: child_token_budget,
                 task: task_async,
@@ -1812,23 +1957,102 @@ impl Tool for SessionsSpawnTool {
                 agent: agent_async,
                 exit_criteria: exit_criteria_async,
                 local_cancel,
+                progress: progress.clone(),
             });
 
-            let final_outcome = if timeout_secs > 0 {
-                match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run_future)
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err("timed_out".to_string()),
+            // Stall watch instead of a wall-clock timeout: no progress for
+            // `stall_timeout_secs` raises an alert; twice that stops the run.
+            let final_outcome = if stall_secs > 0 {
+                tokio::pin!(run_future);
+                let mut alerted = false;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
+                    (stall_secs / 4).clamp(1, 30),
+                ));
+                loop {
+                    tokio::select! {
+                        result = &mut run_future => break result,
+                        _ = ticker.tick() => {
+                            let idle = progress.idle_secs();
+                            if idle >= stall_secs.saturating_mul(2) {
+                                break Err(format!(
+                                    "timed_out: no progress for {} min (subagents.stall_timeout_secs = {stall_secs})",
+                                    idle / 60
+                                ));
+                            }
+                            if idle >= stall_secs && !alerted {
+                                alerted = true;
+                                crate::engine::alerts::raise(
+                                    &cfg,
+                                    db.clone(),
+                                    Some(&alert_channel_registry),
+                                    crate::engine::alerts::Alert::stalled(
+                                        chat_id,
+                                        &run_id_async,
+                                        idle,
+                                        stall_secs.saturating_mul(2),
+                                    ),
+                                )
+                                .await;
+                            } else if idle < stall_secs {
+                                alerted = false;
+                            }
+                        }
+                    }
                 }
             } else {
                 run_future.await
             };
 
+            if let Some(task) = progress_reports {
+                task.abort();
+            }
+            // Close the workspace whatever way the run ended: the agent's
+            // work so far is committed on its branch and described.
+            let mut workspace_note = match &prepared_async {
+                Some(p) => {
+                    crate::engine::agent_runs::conclude(db.clone(), p, &task_for_workspace).await
+                }
+                None => String::new(),
+            };
+            if let Ok((_, _, input_tokens, output_tokens)) = &final_outcome {
+                let used = input_tokens + output_tokens;
+                if prepared_async.is_some() && child_token_budget > 0 && used > child_token_budget {
+                    // An external agent reports its tokens when a turn ends.
+                    workspace_note.push_str(&format!(
+                        "\n\n[budget] This run used {used} tokens, over its budget of {child_token_budget}."
+                    ));
+                }
+            }
+            if !workspace_note.trim().is_empty() {
+                log_subagent_event(
+                    db.clone(),
+                    &run_id_async,
+                    "workspace",
+                    Some(workspace_note.trim().to_string()),
+                )
+                .await;
+            }
+            if prepared_async.as_ref().is_some_and(|p| p.owned.is_some()) {
+                crate::engine::agent_runs::post_diff(
+                    &cfg,
+                    &report_channel_registry,
+                    db.clone(),
+                    &auth.caller_channel,
+                    chat_id,
+                    &run_id_async,
+                )
+                .await;
+            }
+            let final_outcome = match final_outcome {
+                Ok((text, artifact, i, o)) => Ok((format!("{text}{workspace_note}"), artifact, i, o)),
+                Err(err) if err == "cancelled" || err.starts_with("timed_out") => Err(err),
+                Err(err) => Err(format!("{err}{workspace_note}")),
+            };
+
             let finish_status = match &final_outcome {
                 Ok(_) => "completed",
                 Err(err) if err == "cancelled" => "cancelled",
-                Err(err) if err == "timed_out" => "timed_out",
+                Err(err) if err.starts_with("timed_out") => "timed_out",
                 Err(err) if err.contains("budget_exceeded:") => "budget_exceeded",
                 Err(_) => "failed",
             };
@@ -1876,13 +2100,17 @@ impl Tool for SessionsSpawnTool {
                     .await;
                     log_subagent_event(db.clone(), &run_id_for_finish, "cancelled", None).await;
                 }
-                Err(err) if err == "timed_out" => {
+                Err(err) if err.starts_with("timed_out") => {
                     let rid = run_id_for_finish.clone();
+                    let reason = err
+                        .strip_prefix("timed_out: ")
+                        .unwrap_or("no progress")
+                        .to_string();
                     let _ = call_blocking(db.clone(), move |db| {
                         db.mark_subagent_finished(FinishSubagentRunParams {
                             run_id: &rid,
                             status: "timed_out",
-                            error_text: Some("Sub-agent run exceeded configured timeout"),
+                            error_text: Some(&format!("Sub-agent run stopped: {reason}")),
                             result_text: None,
                             artifact_json: None,
                             input_tokens: 0,
@@ -1990,6 +2218,7 @@ impl Tool for SessionsSpawnTool {
                 "runtime_target": runtime_target,
                 "token_budget": child_token_budget,
                 "parent_run_id": parent_run_id,
+                "workspace": workspace_json,
             })
             .to_string(),
         )
@@ -2514,11 +2743,12 @@ impl Tool for SubagentsSendTool {
         ToolDefinition {
             name: "subagents_send".into(),
             description:
-                "Send follow-up work to focused subagent by spawning a child continuation run."
+                "Send a message to a sub-agent. A RUNNING external agent (runtime acp) is steered: it stops its current step and goes on with your instruction in the same session. Otherwise follow-up work is spawned as a child continuation run. Targets `run` (run id or label) or, without it, the focused sub-agent."
                     .into(),
             input_schema: schema_object(
                 json!({
                     "message": {"type":"string"},
+                    "run": {"type":"string", "description": "Run id or label. Defaults to the focused sub-agent."},
                     "chat_id": {"type":"integer"}
                 }),
                 &["message"],
@@ -2542,12 +2772,45 @@ impl Tool for SubagentsSendTool {
             Some(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => return ToolResult::error("Missing required parameter: message".into()),
         };
-        let focused_run =
-            match call_blocking(self.db.clone(), move |db| db.get_subagent_focus(chat_id)).await {
+        let named_run = match input.get("run").and_then(|v| v.as_str()).map(str::trim) {
+            Some(reference) if !reference.is_empty() => {
+                match crate::engine::agent_runs::resolve_run(self.db.clone(), chat_id, reference)
+                    .await
+                {
+                    Ok(Some(run_id)) => Some(run_id),
+                    Ok(None) => {
+                        return ToolResult::error(format!("No run '{reference}' in this chat"))
+                    }
+                    Err(e) => return ToolResult::error(e),
+                }
+            }
+            _ => None,
+        };
+        let focused_run = match named_run {
+            Some(run_id) => run_id,
+            None => match call_blocking(self.db.clone(), move |db| db.get_subagent_focus(chat_id))
+                .await
+            {
                 Ok(Some(v)) => v,
-                Ok(None) => return ToolResult::error("No focused subagent for this chat".into()),
+                Ok(None) => {
+                    return ToolResult::error(
+                        "No focused subagent for this chat; pass `run`".into(),
+                    )
+                }
                 Err(e) => return ToolResult::error(format!("Failed loading subagent focus: {e}")),
-            };
+            },
+        };
+        // A running external agent takes the message in its own session.
+        if crate::engine::agent_workspace::steer(&focused_run, &message) {
+            return ToolResult::success(
+                json!({
+                    "status": "steered",
+                    "run_id": focused_run,
+                    "note": "The agent stops its current step and continues with this instruction in the same session.",
+                })
+                .to_string(),
+            );
+        }
         let focused_run_for_load = focused_run.clone();
         let parent = match call_blocking(self.db.clone(), move |db| {
             db.get_subagent_run(&focused_run_for_load, chat_id)
@@ -2561,7 +2824,9 @@ impl Tool for SubagentsSendTool {
 
         let spawn_tool =
             SessionsSpawnTool::new(&self.config, self.db.clone(), self.channel_registry.clone());
-        let remaining_budget = (parent.token_budget - parent.total_tokens).max(0);
+        // A parent without a budget (0) gives its follow-up none either.
+        let remaining_budget =
+            (parent.token_budget > 0).then(|| (parent.token_budget - parent.total_tokens).max(0));
         let parent_runtime = if parent.provider.starts_with("acp") {
             "acp"
         } else {
@@ -2588,6 +2853,96 @@ impl Tool for SubagentsSendTool {
     }
 }
 
+/// Merge finished external-agent branches, in order, with tests after each.
+pub struct SubagentsMergeTool {
+    config: Config,
+    db: Arc<Database>,
+}
+
+impl SubagentsMergeTool {
+    pub fn new(config: &Config, db: Arc<Database>) -> Self {
+        Self {
+            config: config.clone(),
+            db,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for SubagentsMergeTool {
+    fn name(&self) -> &str {
+        "subagents_merge"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "subagents_merge".into(),
+            description: "Merge the branches of finished external-agent runs (runtime acp, target with a `repo`) into the repository, one after another in the order given. Each branch is merged on an integration branch; the target's `test_command` runs after each merge and a failing or conflicting branch is left out. The repository's checked-out branch is then fast-forwarded if it is clean and has not moved; otherwise the result stays on the integration branch. Without `runs`, every finished branch of the chat is merged, oldest first. A branch that changed files outside its declared scope is skipped unless `force` is true. High risk: needs approval.".into(),
+            input_schema: schema_object(
+                json!({
+                    "runs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Run ids or labels, in merge order."
+                    },
+                    "force": {"type": "boolean"},
+                    "chat_id": {"type": "integer"}
+                }),
+                &[],
+            ),
+        }
+    }
+
+    async fn execute(&self, input: serde_json::Value) -> ToolResult {
+        let auth = match auth_context_from_input(&input) {
+            Some(v) => v,
+            None => {
+                return ToolResult::error("subagents_merge requires caller auth context".into())
+            }
+        };
+        let chat_id = input
+            .get("chat_id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(auth.caller_chat_id);
+        if let Err(e) = authorize_chat_access(&input, chat_id) {
+            return ToolResult::error(e);
+        }
+        let runs: Vec<String> = input
+            .get("runs")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let force = input
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        match crate::engine::agent_runs::merge_runs(
+            &self.config,
+            self.db.clone(),
+            chat_id,
+            &runs,
+            force,
+        )
+        .await
+        {
+            Ok(report) => {
+                let text = crate::engine::agent_runs::merge_report_text(&report, false);
+                if report.items.iter().any(|i| i.merged) {
+                    ToolResult::success(text)
+                } else {
+                    ToolResult::error(text)
+                }
+            }
+            Err(e) => ToolResult::error(e),
+        }
+    }
+}
+
 pub struct SubagentsLogTool {
     db: Arc<Database>,
 }
@@ -2601,6 +2956,21 @@ struct OrchestratePackage {
 /// Marker prefix a failed contract leaves at the head of result_text
 /// (produced by completion_contract::render_report).
 const CONTRACT_FAILED_MARKER: &str = "[completion contract] FAILED";
+
+/// What an orchestrate result says about work packages that were not
+/// started (`null` when all were).
+fn not_started_note(tasks: &[String], allowed_workers: usize) -> serde_json::Value {
+    if tasks.is_empty() {
+        return serde_json::Value::Null;
+    }
+    json!({
+        "count": tasks.len(),
+        "reason": format!(
+            "only {allowed_workers} worker(s) may run at once here; these packages were NOT started. Call subagents_orchestrate again for them once the current workers finish."
+        ),
+        "tasks": tasks,
+    })
+}
 
 pub struct SubagentsOrchestrateTool {
     config: Config,
@@ -2757,22 +3127,17 @@ impl Tool for SubagentsOrchestrateTool {
         if packages.is_empty() {
             return ToolResult::error("work_packages must include at least one item".into());
         }
-        let max_workers = self
-            .config
-            .subagents
-            .orchestrate_max_workers
-            .min(self.config.subagents.max_children_per_run);
+        let max_workers = self.config.subagents.max_active_per_chat.max(1);
         let wait = input.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
         let wait_timeout_secs = input
             .get("wait_timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(120)
             .clamp(1, 1200);
-        let total_budget = input
+        let requested_total = input
             .get("token_budget_total")
             .and_then(|v| v.as_i64())
-            .filter(|v| *v > 0)
-            .unwrap_or(self.config.subagents.max_tokens_per_run);
+            .filter(|v| *v > 0);
         let parent_run_id = input
             .get("__subagent_runtime")
             .and_then(|v| v.get("run_id"))
@@ -2780,23 +3145,37 @@ impl Tool for SubagentsOrchestrateTool {
             .map(str::to_string);
         let parent_meta = subagent_runtime_meta_from_input(&input);
         let parent_remaining = parent_meta.as_ref().and_then(|m| m.token_budget_remaining);
-        let total_budget = if let Some(remaining) = parent_remaining {
-            total_budget.min(remaining.max(0))
-        } else {
-            total_budget
+        // No budget unless the caller asks for one or the parent run has one.
+        let total_budget = match (requested_total, parent_remaining) {
+            (Some(total), Some(remaining)) => Some(total.min(remaining.max(0))),
+            (Some(total), None) => Some(total),
+            (None, Some(remaining)) => Some(remaining.max(0)),
+            (None, None) => None,
         };
-        if total_budget < 2_000 {
-            return ToolResult::error(format!(
-                "subagent budget exhausted for orchestration: remaining {} < 2000",
-                total_budget
-            ));
+        if let Some(total) = total_budget {
+            if total < 2_000 {
+                return ToolResult::error(format!(
+                    "subagent budget exhausted for orchestration: remaining {total} < 2000"
+                ));
+            }
         }
-        let max_workers_by_budget = (total_budget / 2_000).max(1) as usize;
-        let allowed_workers = max_workers.min(max_workers_by_budget).max(1);
-        if packages.len() > allowed_workers {
-            packages.truncate(allowed_workers);
-        }
-        let each_budget = (total_budget / packages.len() as i64).clamp(2_000, total_budget);
+        let allowed_workers = match total_budget {
+            Some(total) => max_workers.min((total / 2_000).max(1) as usize),
+            None => max_workers,
+        };
+        // Packages beyond the worker limit are not started; the result names
+        // them so the caller can run them in a later call.
+        let not_started: Vec<String> = packages
+            .iter()
+            .skip(allowed_workers)
+            .map(|pkg| pkg.task.clone())
+            .collect();
+        packages.truncate(allowed_workers);
+        // 0 = unlimited per worker.
+        let each_budget = total_budget
+            .map(|total| (total / packages.len() as i64).clamp(2_000, total))
+            .unwrap_or(0);
+        let total_budget = total_budget.unwrap_or(0);
 
         let spawn_tool =
             SessionsSpawnTool::new(&self.config, self.db.clone(), self.channel_registry.clone());
@@ -2847,7 +3226,7 @@ impl Tool for SubagentsOrchestrateTool {
                         "depth": meta.depth,
                         "runtime": meta.runtime.as_deref().unwrap_or("native"),
                         "runtime_target": meta.runtime_target.clone(),
-                        "token_budget_remaining": each_budget,
+                        "token_budget_remaining": (each_budget > 0).then_some(each_budget),
                     }),
                 );
                 serde_json::Value::Object(obj)
@@ -2882,6 +3261,7 @@ impl Tool for SubagentsOrchestrateTool {
                     "run_ids": spawned,
                     "token_budget_total": total_budget,
                     "token_budget_each": each_budget,
+                    "not_started": not_started_note(&not_started, allowed_workers),
                 })
                 .to_string(),
             );
@@ -2979,7 +3359,7 @@ impl Tool for SubagentsOrchestrateTool {
                                 "depth": meta.depth,
                                 "runtime": meta.runtime.as_deref().unwrap_or("native"),
                                 "runtime_target": meta.runtime_target.clone(),
-                                "token_budget_remaining": each_budget,
+                                "token_budget_remaining": (each_budget > 0).then_some(each_budget),
                             }),
                         );
                     }
@@ -3077,6 +3457,7 @@ impl Tool for SubagentsOrchestrateTool {
                 "goal": goal,
                 "workers": spawned.len(),
                 "run_ids": spawned,
+                "not_started": not_started_note(&not_started, allowed_workers),
                 "retried": retried,
                 "runs": runs.into_iter().map(|r| json!({
                     "run_id": r.run_id,
@@ -3710,13 +4091,24 @@ mod tests {
 
     #[test]
     fn test_compute_child_token_budget_respects_parent_remaining() {
-        let budget = compute_child_token_budget(Some(5000), Some(3000), 120000).unwrap();
+        let budget = compute_child_token_budget(Some(5000), Some(3000)).unwrap();
         assert_eq!(budget, 3000);
+        assert_eq!(compute_child_token_budget(None, Some(3000)).unwrap(), 3000);
+    }
+
+    #[test]
+    fn test_compute_child_token_budget_is_unlimited_by_default() {
+        assert_eq!(compute_child_token_budget(None, None).unwrap(), 0);
+        assert_eq!(compute_child_token_budget(Some(500), None).unwrap(), 2_000);
+        assert_eq!(
+            compute_child_token_budget(Some(90_000), None).unwrap(),
+            90_000
+        );
     }
 
     #[test]
     fn test_compute_child_token_budget_rejects_exhausted_parent() {
-        let err = compute_child_token_budget(None, Some(1500), 120000).unwrap_err();
+        let err = compute_child_token_budget(None, Some(1500)).unwrap_err();
         assert!(err.contains("budget exhausted"));
     }
 

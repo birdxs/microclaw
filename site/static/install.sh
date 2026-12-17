@@ -39,13 +39,15 @@ print_help() {
 Usage: install.sh [--skip-run]
 
 Options:
-  --skip-run   Do not auto-run microclaw after install.
+  --skip-run   Do not run 'microclaw --version' after install.
 
 Environment:
   MICROCLAW_VERSION       Install this release (for example 1.0.0 or 0.31.0) instead of
                           the latest one.
   MICROCLAW_INSTALL_DIR   Directory to install the binary into.
   MICROCLAW_REPO          GitHub repository to install from (default microclaw/microclaw).
+  GITHUB_TOKEN, GH_TOKEN  Sent to the GitHub API when set (avoids the rate limit that
+                          shared addresses run into: "error: 403").
 EOF
 }
 
@@ -126,10 +128,22 @@ detect_install_dir() {
 }
 
 download_release_json() {
+  # GitHub allows 60 unauthenticated API requests an hour per address, which a
+  # shared address (a cloud server, CI) can use up. A token in GITHUB_TOKEN or
+  # GH_TOKEN is sent when present.
+  local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
   if need_cmd curl; then
-    curl -fsSL "$API_URL"
+    if [ -n "$token" ]; then
+      curl -fsSL -H "Authorization: Bearer $token" "$API_URL"
+    else
+      curl -fsSL "$API_URL"
+    fi
   elif need_cmd wget; then
-    wget -qO- "$API_URL"
+    if [ -n "$token" ]; then
+      wget -qO- --header="Authorization: Bearer $token" "$API_URL"
+    else
+      wget -qO- "$API_URL"
+    fi
   else
     err "Neither curl nor wget is available"
     exit 1
@@ -262,6 +276,7 @@ main() {
   log "Installing ${BIN_NAME} for ${os}/${arch}..."
   if ! release_json="$(download_release_json)"; then
     err "Could not read ${RELEASE_LABEL} of ${REPO} (${API_URL})."
+    err "If the error above is 403, this address has used up GitHub's hourly limit for requests without a token: wait an hour, or set GITHUB_TOKEN and run again."
     if [ -n "$PINNED_VERSION" ]; then
       err "Check that v${PINNED_VERSION} exists: https://github.com/${REPO}/releases"
     fi
@@ -294,23 +309,23 @@ main() {
     log "Make sure '$HOME/.local/bin' is in PATH."
     log "Example: export PATH=\"\$HOME/.local/bin:\$PATH\""
   fi
-  log "${BIN_NAME}"
   if should_skip_run; then
-    log "Skipping auto-run (--skip-run)."
+    log "Skipping the version check (--skip-run)."
   elif [ "$had_existing_bin" -eq 1 ]; then
-    log "Skipping auto-run (upgrade detected)."
+    log "Upgrade done. If the background service is installed, restart it: ${BIN_NAME} gateway restart"
   elif need_cmd "${BIN_NAME}"; then
-    log "Running: ${BIN_NAME}"
-    if ! "${BIN_NAME}"; then
-      err "Auto-run failed. Try running: ${BIN_NAME}"
+    if ! "${BIN_NAME}" --version; then
+      err "${BIN_NAME} did not start. Try running: ${BIN_NAME} --version"
     fi
+    log ""
+    log "Next: run '${BIN_NAME} setup' to connect a model and a chat channel."
   else
     log "Could not find '${BIN_NAME}' in PATH."
     log "Add this directory to PATH: ${install_dir}"
     if [ "$install_dir" = "$HOME/.local/bin" ]; then
       log "Example: export PATH=\"\$HOME/.local/bin:\$PATH\""
     fi
-    log "Then run: ${install_dir}/${BIN_NAME}"
+    log "Then run: ${install_dir}/${BIN_NAME} setup"
   fi
 }
 

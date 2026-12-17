@@ -12,11 +12,11 @@ sidebar_position: 8
 
 [Safety rules](./inner-life.md#safety-on-by-default) outrank all of it: the bot never claims to be human, and a message with signs of self-harm turns the whole layer off for that turn.
 
-None of this adds model calls. It only shapes wording: tools, approvals and risk checks are unaffected. It applies to interactive turns on chat channels (Telegram, Discord, Slack, Feishu, web, webhook), never to scheduled tasks, ACP, `microclaw run` or SDK embedding unless you list the channel.
+None of this adds model calls. It only shapes wording: tools, approvals and risk checks are unaffected. It applies to interactive turns on chat channels (Telegram, Discord, Slack, web, webhook), never to scheduled tasks, ACP, `microclaw run` or SDK embedding unless you list the channel.
 
 ## SOUL.md frontmatter
 
-Put an optional YAML block at the top of `SOUL.md` (global or per-chat). The numbers steer the runtime and are never shown to the model as numbers. Everything is optional; missing values use the defaults shown.
+Put an optional YAML block at the top of `SOUL.md` (global or per-chat). The numbers steer the runtime and are never shown to the model as numbers. Everything is optional; the comments give the default of each value.
 
 ```markdown
 ---
@@ -33,7 +33,7 @@ persona:
   verbal_tics: ["on it"]  # phrases that are "its own", used now and then
   avoid_phrases: ["Great question"]
   emoji: 0.15             # tendency to use emoji (default 0.1)
-  baseline_affect: { pleasure: 0.3, arousal: 0.0, dominance: 0.3 }   # -1.0–1.0
+  baseline_affect: { pleasure: 0.3, arousal: 0.0, dominance: 0.3 }   # -1.0–1.0 (default 0.2 / 0.0 / 0.2)
 ---
 # Soul
 ...
@@ -61,6 +61,10 @@ persona:
 `/persona` shows which SOUL is in use, its traits and humour, which parts of the layer are on in this chat, the bot's current mood (when tracked) and the style line of the last reply. `/persona reset` puts the mood back to the baseline; when the channel has an operator list, only operators can do that.
 
 Running jokes are ordinary memories in the `RAPPORT` category: `/memory`, the web System page and `/api/v1/memory` list, fix and forget them like any other memory, and every time one is brought back it is logged as a recall.
+
+## How it holds up
+
+`microclaw eval persona` replays four long conversations (40+ turns, Chinese and English, with false claims to confirm, questions about the bot itself and vulnerable moments) with the persona layer on and off, and has a judge model score them. On DeepSeek (1.2.3, four runs): no drift over 40 turns, no flattery of 48 false claims, 43 of 44 meta replies within the disclosure rule, and in 120 blind comparisons the persona run was much less annoying (63:14), somewhat more consistent (29:16) and as human-like (30:30) as the plain prompt. Details in [Replay evaluation](./eval#the-persona-suite).
 
 ## Why it works this way
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::client::{skill_catalog, MicroClaw, TempStorage};
 use crate::error::Error;
 use crate::options::{
-    ApprovalMode, McpServer, PluginSources, SandboxBackend, ShellSandbox, SubagentAccess,
+    ApprovalMode, Budget, McpServer, PluginSources, SandboxBackend, ShellSandbox, SubagentAccess,
     ToolResultLimit, WorkingDirLayout,
 };
 use crate::tool::{invalid_tool_name, Tool, ToolRisk};
@@ -67,7 +67,7 @@ enum Storage {
 /// | Sub-agents | full sub-agent tool set | [`subagents`](Self::subagents) |
 /// | Shell sandbox | off | [`shell_sandbox`](Self::shell_sandbox) |
 /// | Concurrent runs | 4 | [`max_concurrent_runs`](Self::max_concurrent_runs) |
-/// | Tool iterations per run | 100 | [`max_tool_iterations`](Self::max_tool_iterations) |
+/// | Tool iterations per run | no limit | [`max_tool_iterations`](Self::max_tool_iterations) |
 /// | Built-in tool timeout | 30 s | [`tool_timeout`](Self::tool_timeout) |
 /// | MCP request timeout | 120 s | [`mcp_request_timeout`](Self::mcp_request_timeout) |
 /// | Run time limit | none | [`run_timeout`](Self::run_timeout) |
@@ -110,6 +110,7 @@ pub struct MicroClawBuilder {
     context_budget_hint: Option<bool>,
     detachable_commands: Option<bool>,
     tool_result_limit: Option<ToolResultLimit>,
+    budget: Option<Budget>,
     caller_channel: String,
     approvals: Option<ApprovalMode>,
     subagents: Option<SubagentAccess>,
@@ -175,6 +176,7 @@ impl MicroClawBuilder {
             context_budget_hint: None,
             detachable_commands: None,
             tool_result_limit: None,
+            budget: None,
             caller_channel: "embedded-app".into(),
             approvals: None,
             subagents: None,
@@ -356,6 +358,13 @@ impl MicroClawBuilder {
         self
     }
 
+    /// Token and cost limits for runs, sessions and the day; see [`Budget`]. A run past a
+    /// limit fails with [`Error::BudgetExceeded`]. No limits by default.
+    pub fn budget(mut self, budget: Budget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
     /// How much of a tool result the model sees before it is shortened.
     /// [`ToolResultLimit::chat`] by default.
     pub fn tool_result_limit(mut self, limit: ToolResultLimit) -> Self {
@@ -475,7 +484,8 @@ impl MicroClawBuilder {
         self
     }
 
-    /// Stop a run after this many model calls. 100 by default.
+    /// Stop a run after this many model calls. No limit by default; 0 also
+    /// means no limit ([`budget`](Self::budget) sets hard limits).
     pub fn max_tool_iterations(mut self, iterations: usize) -> Self {
         self.max_tool_iterations = Some(iterations);
         self
@@ -711,6 +721,18 @@ impl MicroClawBuilder {
         if let Some(tokens) = self.compact_keep_recent_tokens {
             config.compact_keep_recent_tokens = tokens;
         }
+        if let Some(budget) = self.budget {
+            let b = &mut config.budgets;
+            b.per_turn_tokens = budget.per_run_tokens;
+            b.per_turn_cost_usd = budget.per_run_cost_usd;
+            b.per_session_tokens = budget.per_session_tokens;
+            b.per_session_cost_usd = budget.per_session_cost_usd;
+            b.per_chat_daily_tokens = budget.per_session_daily_tokens;
+            b.per_chat_daily_cost_usd = budget.per_session_daily_cost_usd;
+            b.daily_tokens = budget.daily_tokens;
+            b.daily_cost_usd = budget.daily_cost_usd;
+            b.exempt_control_chats = false;
+        }
         if let Some(limit) = self.tool_result_limit {
             config.tool_result_truncation_threshold_chars = limit.threshold_chars;
             config.tool_result_truncation_head_chars = limit.head_chars;
@@ -810,11 +832,6 @@ impl MicroClawBuilder {
             }
         }
         if let Some(iterations) = self.max_tool_iterations {
-            if iterations == 0 {
-                return Err(Error::configuration(
-                    "max_tool_iterations must be greater than 0",
-                ));
-            }
             config.max_tool_iterations = iterations;
         }
         if let Some(timeout) = self.tool_timeout {

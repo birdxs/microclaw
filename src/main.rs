@@ -36,9 +36,10 @@ const EXAMPLES: &str = concat!(
     "  microclaw doctor delivery       Inspect durable delivery and retry health\n",
     "  microclaw start                 Start the bot on the enabled channels\n",
     "  microclaw skill audit           Audit local skills (duplicates, stale, thin)\n",
+    "  microclaw skill validate <dir>  Check skills against the Agent Skills spec\n",
     "  microclaw audit verify          Verify the tamper-evident audit log\n",
     "  microclaw eval <file|dir>       Evaluate recorded session trajectories\n",
-    "  microclaw eval replay|compaction  Replay suites with a score table (live or --offline)\n",
+    "  microclaw eval replay|compaction|dream|proactive|persona|subagent  Replay suites with a score table (live or --offline)\n",
     "  microclaw canary <model>        Probe a candidate model before switching config\n",
     "  microclaw canary providers      Run the provider regression matrix (keys from env)\n",
     "\n",
@@ -69,7 +70,7 @@ enum MainCommand {
     Acp,
     /// Run a single prompt headlessly and print the reply (for scripts/CI)
     Run(RunCommand),
-    /// Full-screen setup wizard (or `setup --enable-sandbox`)
+    /// Set up or change the configuration by answering a few questions
     Setup(SetupCommand),
     /// Preflight diagnostics
     #[command(disable_help_flag = true)]
@@ -106,6 +107,8 @@ enum MainCommand {
     Audit(AuditCommand),
     /// Re-embed active memories (requires `sqlite-vec` feature)
     Reembed,
+    /// Long-term memory store tools (copy between SQLite and Postgres)
+    Memory(MemoryCommand),
     /// Upgrade MicroClaw: install the latest release, or check / migrate /
     /// roll back this installation's config and data
     Upgrade(UpgradeCommand),
@@ -129,6 +132,41 @@ struct RunCommand {
     /// consecutive runs share conversation context
     #[arg(long, value_name = "NAME")]
     session: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct MemoryCommand {
+    #[command(subcommand)]
+    action: MemoryAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryAction {
+    /// Copy every memory store table to another store. Rows are matched by
+    /// id, so the copy can be repeated; nothing is deleted from the source.
+    #[command(after_help = "\x1b[1mExamples:\x1b[22m\n  \
+        microclaw memory migrate --to postgres --dry-run\n  \
+        microclaw memory migrate --to postgres --url postgres://user@host/db\n  \
+        microclaw memory migrate --to sqlite")]
+    Migrate(MemoryMigrateArgs),
+}
+
+#[derive(Debug, Args)]
+struct MemoryMigrateArgs {
+    /// Target store: `postgres` (copy local SQLite into Postgres) or
+    /// `sqlite` (copy Postgres back into the local SQLite database)
+    #[arg(long, value_parser = ["postgres", "sqlite"])]
+    to: String,
+    /// Postgres URL (`postgres://…` or `env:NAME`); defaults to
+    /// `memory.postgres.url` from the config
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+    /// Only count the rows on both sides
+    #[arg(long)]
+    dry_run: bool,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -157,7 +195,7 @@ enum ConfigCheckAction {
     microclaw eval replay --offline             Deterministic offline run (no key, CI)")]
 struct EvalCommand {
     /// Path to a session fixture (.json) or a directory of fixtures, or
-    /// `replay` / `compaction` to run a replay suite
+    /// `replay` / `compaction` / `dream` / `proactive` / `persona` / `subagent` to run a replay suite
     path: String,
     /// Replay suites: use the deterministic offline model (no key needed)
     #[arg(long)]
@@ -246,12 +284,82 @@ struct SetupCommand {
     /// Enable sandbox mode in config
     #[arg(long)]
     enable_sandbox: bool,
-    /// Assume yes for follow-up prompts
+    /// No questions: take flags, the environment and the existing config
     #[arg(short = 'y', long)]
     yes: bool,
     /// Suppress follow-up tips
     #[arg(long)]
     quiet: bool,
+    /// One answer per line instead of the interactive prompts
+    #[arg(long)]
+    plain: bool,
+    /// Language of the questions: en or zh
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+    /// Save without the live checks of the model and the chat platforms
+    #[arg(long)]
+    no_verify: bool,
+    /// Model provider id (anthropic, openai, deepseek, openrouter, ollama, custom, ...)
+    #[arg(long, value_name = "ID")]
+    provider: Option<String>,
+    /// Environment variable that holds the provider's API key
+    #[arg(long, value_name = "VAR")]
+    api_key_env: Option<String>,
+    /// Model name (default: the provider's first model)
+    #[arg(long, value_name = "NAME")]
+    model: Option<String>,
+    /// API base URL, for `custom` and self-hosted providers
+    #[arg(long, value_name = "URL")]
+    base_url: Option<String>,
+    /// Environment variable that holds a Telegram bot token (turns Telegram on)
+    #[arg(long, value_name = "VAR")]
+    telegram_token_env: Option<String>,
+    /// Environment variable that holds a Discord bot token (turns Discord on)
+    #[arg(long, value_name = "VAR")]
+    discord_token_env: Option<String>,
+    /// Environment variable that holds a Slack bot token, xoxb-… (turns
+    /// Slack on; needs --slack-app-token-env too)
+    #[arg(long, value_name = "VAR")]
+    slack_bot_token_env: Option<String>,
+    /// Environment variable that holds a Slack app-level token, xapp-…
+    #[arg(long, value_name = "VAR")]
+    slack_app_token_env: Option<String>,
+    /// Owner of the bot on a channel, as <channel>=<id> (repeatable)
+    #[arg(long = "operator", value_name = "CHANNEL=ID")]
+    operators: Vec<String>,
+    /// Environment variable that holds a new Web console password
+    #[arg(long, value_name = "VAR")]
+    web_password_env: Option<String>,
+    /// Where the bot keeps its data
+    #[arg(long, value_name = "DIR")]
+    data_dir: Option<String>,
+    /// Personality: chat (the bot asks in the first conversation), default,
+    /// concise, warm, playful or formal
+    #[arg(long, value_name = "CHOICE")]
+    persona: Option<String>,
+}
+
+impl SetupCommand {
+    fn options(&self) -> setup::SetupOptions {
+        setup::SetupOptions {
+            yes: self.yes,
+            plain: self.plain,
+            lang: self.lang.clone(),
+            no_verify: self.no_verify,
+            provider: self.provider.clone(),
+            api_key_env: self.api_key_env.clone(),
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            telegram_token_env: self.telegram_token_env.clone(),
+            discord_token_env: self.discord_token_env.clone(),
+            slack_bot_token_env: self.slack_bot_token_env.clone(),
+            slack_app_token_env: self.slack_app_token_env.clone(),
+            operators: self.operators.clone(),
+            web_password_env: self.web_password_env.clone(),
+            data_dir: self.data_dir.clone(),
+            persona: self.persona.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -638,6 +746,67 @@ fn handle_audit_cli(cmd: AuditCommand) -> anyhow::Result<i32> {
     }
 }
 
+fn memory_migrate_cli(args: &MemoryMigrateArgs) -> anyhow::Result<i32> {
+    use microclaw_server::config::MemoryPostgresConfig;
+    use microclaw_server::db::{copy_memory_store, open_postgres_store, StoreEnd};
+
+    let config = Config::load()?;
+    let url = match &args.url {
+        Some(url) => MemoryPostgresConfig { url: url.clone() }.resolved_url(),
+        None => config.memory.postgres.resolved_url(),
+    }
+    .map_err(|e| anyhow::anyhow!("{e} (pass --url or set memory.postgres.url)"))?;
+    let local = db::Database::new(&config.runtime_data_dir())?;
+    let pool = open_postgres_store(&url)?;
+    let (from, to) = if args.to == "postgres" {
+        (StoreEnd::Sqlite(&local), StoreEnd::Postgres(&pool))
+    } else {
+        (StoreEnd::Postgres(&pool), StoreEnd::Sqlite(&local))
+    };
+    let report = copy_memory_store(&from, &to, &local, args.dry_run)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Memory store {} {} -> {}",
+            if report.dry_run { "dry run" } else { "copy" },
+            report.from,
+            report.to
+        );
+        println!(
+            "  {:<26} {:>8} {:>8} {:>8}",
+            "table", "source", "before", "after"
+        );
+        for t in &report.tables {
+            println!(
+                "  {:<26} {:>8} {:>8} {:>8}",
+                t.table, t.source_rows, t.target_rows_before, t.target_rows_after
+            );
+        }
+        if !report.dry_run {
+            println!("  checked {} memories field by field", report.sampled);
+        }
+        for m in &report.mismatches {
+            println!("  MISMATCH: {m}");
+        }
+        if !report.dry_run && report.mismatches.is_empty() {
+            let backend = if args.to == "postgres" {
+                "postgres"
+            } else {
+                "sqlite"
+            };
+            println!("\nDone. Next steps:");
+            println!("  1. set `memory.backend: {backend}` in the config and restart microclaw");
+            println!(
+                "  2. run `microclaw reembed` to rebuild the vector index (vectors are not copied)"
+            );
+            println!("  Writes made to the old store after this copy are not included: stop");
+            println!("  microclaw before the copy, or run it again before switching.");
+        }
+    }
+    Ok(if report.mismatches.is_empty() { 0 } else { 1 })
+}
+
 async fn reembed_memories() -> anyhow::Result<()> {
     let config = Config::load()?;
 
@@ -654,6 +823,7 @@ async fn reembed_memories() -> anyhow::Result<()> {
         use microclaw_server::embedding;
         let runtime_data_dir = config.runtime_data_dir();
         let db = db::Database::new(&runtime_data_dir)?;
+        microclaw_server::memory_backend::attach_configured_store(&db, &config)?;
 
         let provider = embedding::create_provider(&config);
         let provider = match provider {
@@ -731,22 +901,21 @@ async fn main() -> anyhow::Result<()> {
                         "Tip: run `microclaw doctor sandbox` to see which sandbox is active (Docker, or the local OS sandbox when Docker is not running)."
                     );
                 }
+                return Ok(());
             } else {
-                let saved = setup::run_setup_wizard()?;
-                if saved {
-                    println!("Setup saved to microclaw.config.yaml");
-                    println!();
-                    println!("Next steps:");
-                    println!("  1) microclaw doctor          # verify your setup");
-                    println!("     microclaw doctor --online # …and test the API key/model with a live request");
-                    println!(
-                        "  2) microclaw start           # start the bot on the enabled channels"
-                    );
-                } else {
-                    println!("Setup canceled");
+                let result = setup::run_setup(setup_args.options())?;
+                if result.cancelled {
+                    std::process::exit(130);
+                }
+                match result.after {
+                    setup::After::Start => Some("start"),
+                    setup::After::InstallService => {
+                        gateway::handle_gateway_cli(&["install".to_string()])?;
+                        return Ok(());
+                    }
+                    setup::After::Nothing => return Ok(()),
                 }
             }
-            return Ok(());
         }
         Some(MainCommand::Doctor { args }) => {
             doctor::run_cli(&args)?;
@@ -763,6 +932,22 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Some(MainCommand::Skill { args }) => {
+            // `validate` checks skill files and needs no config.
+            if args.first().map(String::as_str) == Some("validate") {
+                let mut path = None;
+                let mut json = false;
+                for arg in &args[1..] {
+                    match arg.as_str() {
+                        "--json" => json = true,
+                        other if path.is_none() => path = Some(other.to_string()),
+                        other => anyhow::bail!("unexpected argument: {other}"),
+                    }
+                }
+                let Some(path) = path else {
+                    anyhow::bail!("usage: microclaw skill validate <path> [--json]");
+                };
+                std::process::exit(microclaw_server::clawhub::cli::run_validate(&path, json));
+            }
             let config = Config::load()?;
             microclaw_server::clawhub::cli::handle_skill_cli(&args, &config).await?;
             return Ok(());
@@ -828,6 +1013,11 @@ async fn main() -> anyhow::Result<()> {
         Some(MainCommand::Reembed) => {
             return reembed_memories().await;
         }
+        Some(MainCommand::Memory(cmd)) => match cmd.action {
+            MemoryAction::Migrate(args) => {
+                std::process::exit(memory_migrate_cli(&args)?);
+            }
+        },
         Some(MainCommand::Upgrade(cmd)) => {
             if cmd.dry_run || cmd.migrate || cmd.rollback.is_some() || cmd.list_backups {
                 std::process::exit(handle_upgrade_data_cli(&cmd));
@@ -850,13 +1040,27 @@ async fn main() -> anyhow::Result<()> {
     let config = match Config::load() {
         Ok(c) => c,
         Err(MicroClawError::Config(e)) => {
-            eprintln!("Config missing/invalid: {e}");
-            eprintln!("Launching setup wizard...");
-            let saved = setup::run_setup_wizard()?;
-            if !saved {
+            // Only a missing file starts setup; a file that exists but does
+            // not load is the operator's to fix, never to be overwritten.
+            let missing = matches!(Config::resolve_config_path(), Ok(None))
+                || !Config::config_path_for_setup().exists();
+            if !missing || !setup::can_prompt() {
+                eprintln!("Config missing/invalid: {e}");
+                if missing {
+                    eprintln!("Run `microclaw setup` to create one (or `microclaw setup --yes` with flags, see `microclaw setup --help`).");
+                }
+                return Err(anyhow::anyhow!("no usable configuration"));
+            }
+            eprintln!("No configuration yet. Starting setup...");
+            let result = setup::run_setup(setup::SetupOptions::default())?;
+            if !result.saved {
                 return Err(anyhow::anyhow!(
-                    "setup canceled and config is still incomplete"
+                    "setup was cancelled and there is no configuration"
                 ));
+            }
+            if result.after == setup::After::InstallService {
+                gateway::handle_gateway_cli(&["install".to_string()])?;
+                return Ok(());
             }
             Config::load()?
         }

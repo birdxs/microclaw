@@ -50,7 +50,7 @@ cargo build --release --features sqlite-vec
 
 ### Linux compatibility
 
-Release binaries use the GNU Linux target and are built on GitHub's current `ubuntu-latest` runner. At the time this guide was updated, they require glibc 2.39 or newer and OpenSSL 3.
+Release binaries use the GNU Linux target and are built on GitHub's Ubuntu 22.04 runners. Since 1.5.0 they require glibc 2.35 or newer (Ubuntu 22.04, Debian 12) and OpenSSL 3; 1.4.1 and earlier required glibc 2.39.
 
 Check the local C library before installing:
 
@@ -78,13 +78,13 @@ The general check covers the local runtime, configured MCP command dependencies,
 
 ## 3. Configure
 
-Start the interactive setup:
+Run setup:
 
 ```sh
 microclaw setup
 ```
 
-The wizard selects a provider and model, collects optional channel credentials, creates required directories, and writes `microclaw.config.yaml` with a backup of the previous file.
+It asks which model to use and where you want to chat, checks each answer against the real service, and writes `microclaw.config.yaml`. After a Telegram token it asks you to message the bot once, which makes your account its owner. Run it again to change one answer (the previous file is backed up), or use `microclaw setup --yes` with flags on a server. Details: [Setup](https://microclaw.org/docs/setup).
 
 You can also copy and edit the full example:
 

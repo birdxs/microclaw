@@ -4,6 +4,423 @@ All notable changes to this project should be recorded in this file.
 
 The format is loosely based on Keep a Changelog. Dates use UTC.
 
+## 1.8.7 - 2026-12-10
+
+A security patch for new `serde_json` advisories, with one contributed provider.
+
+### Security
+- **`serde_json` 1.0.157** (from 1.0.151) for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. The most serious one: parsing a JSON value from untrusted input could overflow the stack. MicroClaw parses JSON from outside (webhook channel messages, model responses, tool results). `serde` moves to 1.0.230 because 1.0.229 was yanked.
+
+### Added
+- **AI/ML API** as a provider preset (`llm_provider: aimlapi`, OpenAI-compatible, `AIMLAPI_API_KEY` detected by setup) and as a `web_search` backend (`web_search.backend: aimlapi` with `web_search.aimlapi_api_key`). Search requests go only to `tools.aimlapi.com`, and redirects to any other host are refused so the key is never sent elsewhere. Contributed in #587.
+
+## 1.8.6 - 2026-12-05
+
+A patch for a turn that ended with "Error: run ended without a terminal result", found in a real Telegram chat on the day 1.8.5 came out.
+
+### Fixed
+- **Editing a file with Chinese text could end the whole turn.** `edit_file` looked for further matches one byte after each match it found. When the text to replace started with a multi-byte character (any Chinese character, for example), that position fell inside the character and the server thread panicked; the chat got "Error: run ended without a terminal result", the edit was not made, and a message sent meanwhile was never answered. The search now continues after the whole match.
+- **A bug inside one tool ended the turn.** A panic in any tool now comes back to the model as a `tool_panicked` tool error, so the turn goes on and the model can try another way.
+- **Weekly scheduled tasks could land on the wrong day.** The cron library behind `schedule_task` counts weekdays from 1 = Sunday, while models write standard cron (0 or 7 = Sunday, 1 = Monday): "every Monday" became every Sunday, "every Sunday" written as `0` was refused and as `7` became Saturday. Numbers in the weekday field are now read the standard way and stored as day names (`MON`, `SUN`). Tasks created before keep their schedule.
+
+## 1.8.5 - 2026-12-05
+
+A patch for scheduled tasks that duplicated themselves, found on a daily task after one day of use. (1.8.4 was not released.)
+
+### Fixed
+- **A scheduled task could schedule a second copy of itself.** While a task runs its status is `running`, and the chat's task list (the `list_scheduled_tasks` tool, `/status`, dreaming) only showed `active` and `paused` tasks. A run that looked at the list therefore saw "no scheduled tasks", concluded its own task had failed or was gone, created a replacement and told the user so; from the next day the chat got everything twice. A running task is now listed, marked as in progress and as staying scheduled.
+- **A task paused or cancelled during its own run came back.** The end of the run set the task to `active` again whatever had happened meanwhile. A pause or cancel made during the run now stays.
+- **Resuming a running task could start it twice.** `resume_scheduled_task` made a running task `active`, so the scheduler could claim it again while its run was still going. It now answers that the task is running and leaves it alone.
+
+### Tests
+- A delivery invariant checked over 120 generated turns per channel, the real Telegram adapter and dispatcher against a local Bot API stand-in, the real Slack and Discord adapters against HTTP stand-ins, and scheduled runs and concurrent messages end to end through the real scheduler poll. No behaviour change from these.
+
+## 1.8.3 - 2026-12-05
+
+A patch for replies that went missing or were shown as delivered when they were not, found while using the bot on Telegram for a day, and for the related gaps a review of the same paths turned up.
+
+### Fixed
+- **A reply could be lost after `send_message`.** When the agent sent a first message with the `send_message` tool and put the rest of its answer in the final reply, the final reply was dropped on every chat channel (and not stored on Web): any `send_message` call with text counted as "the answer was delivered". The final reply is now held back only when it repeats the text `send_message` already sent.
+- **Telegram: a message sent while a turn was running waited for that turn.** The bot handled one update per chat at a time, so `/stop` did not stop a running task, the "still working on the previous message" notice never appeared, and a follow-up was not folded into the running turn; each was only seen after the turn ended. Messages and button taps are now handled as they arrive (the pipeline still runs one turn per chat).
+- **`/stop` was answered twice.** After the "stopped" reply, the stopped turn's own `Current run aborted.` line was sent as well. It is no longer sent; a scheduled run stopped from the chat is recorded as stopped instead of delivering that line.
+- **Generated skills with a `:` in the description were unreadable.** A skill written by the end-of-turn skill review, `skill_manage`, `sync_skills` or the Learning Foundry put the description into the `SKILL.md` frontmatter unquoted, so a description such as `Set up a program: plan, log` was invalid YAML and the skill was skipped at the next load. Descriptions are quoted now, and a generated `SKILL.md` that the loader would not accept is refused instead of written.
+- **Telegram: a rejected message was recorded as delivered.** `send_message` text, scheduled task output and delivery-outbox retries all go through the adapter's plain text send, which ignored Telegram's answer. A failed send now fails, so the message is queued and retried and a task run is not marked `delivered` when nothing arrived.
+- **Telegram: a long command answer was dropped.** A notice over 4096 characters (the answer of `/memory`, `/usage` or `/agents`, a file diff) was refused by Telegram and only logged. It is sent in parts now.
+- **A finished reply could vanish when a new message arrived while it was being written.** The reply was kept in the conversation but never delivered, and the model then answered only the new message. The model is now told that reply was not shown and must be included.
+- **`send_message` said "sent" for a message that was only queued.** When the platform send fails and the message goes to the delivery outbox, the tool result says so, so the agent does not tell the user it arrived.
+- **`send_message` with a file, a `caption` and `text` dropped the text.** The text is sent as its own message after the file.
+- **No reply at all when the model provider was unreachable.** A network error towards the provider was hidden from the chat entirely. The chat now gets one plain sentence asking to try again (still without the request URL).
+- **`skill_manage patch` could leave an unreadable skill**, and the tool described skill names as allowing underscores, which are refused. A patch that breaks the frontmatter is rejected; the description states the real rule.
+- **Two turns could run in one chat at the same time.** A scheduled task, a button tap or a queued follow-up waited 60 s for the chat's running turn and then started anyway; both turns loaded and saved the same session, and the later save erased the other turn from the conversation. A turn now waits until the running one ends (up to an hour). A scheduled run waits 10 minutes and is otherwise recorded as failed with the reason "the chat was busy", which is reported like any failed run.
+- **A reply that could never be delivered was dropped without a word.** After the delivery outbox gave up (8 attempts), only a counter in the Web console changed, and the model went on as if the user had read the reply. The chat now gets a short notice (the fallback chat if the chat itself cannot be reached), and the model is told on its next turn that the reply was not seen.
+- **Telegram streaming: a failed last edit left a placeholder or half a reply.** With `streaming.enabled`, a reply longer than one message, or a last edit Telegram refused, still counted as delivered. The placeholder is now removed and the reply is sent the regular way, in parts and with the outbox behind it.
+- **A scheduled run could deliver the same text twice.** When the run sent its answer with `send_message` and returned the same text, both arrived. The returned text is not sent again when it repeats what `send_message` already put into the task's chat.
+- **A scheduled reply withheld by a failed completion check stayed in the conversation as if it had been read.** The model is now told the chat never saw it.
+- **A reply cut off at the model's output limit looked complete.** It now ends with a line saying it was cut off and that "continue" gets the rest.
+- **The message for a turn that used up `max_tool_iterations` promised a summary and contained none.** It now says the task is unfinished, which tools were used, and how to go on.
+- **Self-recheck (`self_recheck.enabled`) could replace the answer with "verified, nothing to fix".** The draft is never shown, so the recheck prompt (also a custom one) now requires the complete final answer.
+- **`subagents_orchestrate` dropped work packages beyond the worker limit without saying so.** The result lists them under `not_started`.
+- **After a button tap, an empty model reply sent nothing.** The chat gets the same fallback line as after a message.
+- **The name given in the first conversation lost against the account name.** The system prompt called the account name the bot's name with "highest priority"; with a personality file, the name in it is now the bot's name and the account name is the fallback.
+- **`complete_onboarding` said the new personality applies from the next message even when it does not.** With a role active in the chat or a configured `soul_path`, the written file is not read; the tool result now says so and why.
+- **System prompt:** it claimed the todo list shows progress to the user (no chat channel renders it), and did not say that text written in the same step as a tool call is not shown on chat channels. Both are stated now, so the model puts the answer into its final text or `send_message`.
+- **A first-contact notice or crisis reply could be lost with a repeated answer.** These fixed texts are put in front of the final reply; when that reply was held back because `send_message` had already delivered it, they went with it, and the first-contact notice was marked as shown. They are now sent on their own.
+- **macOS: `microclaw gateway restart` failed on a running service.** Current macOS answers the load step for an already loaded service with "Bootstrap failed: 5: Input/output error", so `restart` (and `start`) stopped there and the old process kept running. A loaded service is now restarted directly.
+
+## 1.8.2 - 2026-12-04
+
+A patch from checking every documentation page against the code: where the two disagreed and the code was wrong, the code is fixed here.
+
+### Changed
+- **Slack: channel messages that do not mention the bot are stored.** They are still not answered, and their files are not downloaded. Before, Slack was the one channel that dropped them, so the bot saw none of the earlier channel talk when it was mentioned later.
+- **Discord and Slack: `allowed_channels` no longer drops direct messages.** The list limits which server channels the bot listens in; a direct message is not a channel and always reaches the bot. If you relied on the list to keep people from messaging the bot directly, set `operators` for the channel (high-risk tools are then refused for everyone else).
+- **`bash` runs for up to 120 s by default, as intended.** The stock `default_tool_timeout_secs` (30) overrode the longer built-in timeouts of `bash` (120), the image and audio tools (60 to 300), so a build or an image generation was cut at 30 s. A tool with a longer built-in timeout now keeps it while `default_tool_timeout_secs` is left at 30; a value you changed still applies to every tool, `tool_timeout_overrides.<tool>` still wins, and no tool gets less than 30 s.
+- **Install scripts:** a first install runs `microclaw --version` and points to `microclaw setup` instead of printing the whole help. `install.ps1` uses the x64 build on Windows on Arm (there is no Arm64 build; it failed before) and sends `GITHUB_TOKEN` / `GH_TOKEN` to the GitHub API when set. The uninstall scripts say how to remove a background service that was left installed.
+
+### Added
+- **Discord: the bot sees images.** Image attachments (up to 4 per message, 10 MB each) are shown to the model when the message addresses the bot. A message with only an image was dropped before.
+
+### Fixed
+- **Telegram: a mention in a photo or file caption counts.** In a group, `@bot` in the caption of a photo or document was not treated as addressing the bot, so it did not answer.
+- **`microclaw setup`, Slack:** the scope check now also names `groups:history`, `mpim:history` and `files:read` when the bot token lacks them (private channels, group DMs, reading images and audio).
+- **`microclaw setup`, Discord:** the warning for a disabled Message Content Intent said Discord would refuse the connection. The bot does connect; in a server it then only reads messages that mention it. The warning says so.
+- **Web console self-check:** the OTLP check read a section that does not exist (`channels.observability`), so "OTLP enabled without an endpoint" never showed. It reads the top-level `observability` section now. Two warnings about keys nothing reads (`otlp_queue_capacity`, `otlp_retry_max_attempts`) are gone.
+- **Texts shown to the model and to users:** `/help` lists `/plan`; the system prompt no longer presents the ClawHub tools as always available; `write_memory` says an expired memory is archived, not deleted; a sandbox-only tool's error and `doctor sandbox`'s help no longer assume Docker; `upgrade --migrate` marks a removed key as "removed" instead of "removed in 1.0".
+
+### Docs
+- Every page of the documentation site was checked against the code and corrected, the architecture diagrams are drawn with Mermaid, and the landing page is complete in all ten languages. The example config and the MCP example files lost an invalid protocol version, a comment for a removed key and a link to the old domain.
+
+## 1.8.1 - 2026-12-04
+
+A patch from live tests of Telegram and Discord in a real client: private chat, first-chat onboarding, commands, approval buttons, group mentions and file sending all work on both; one bug turned up.
+
+### Fixed
+- **A reply could be lost when the bot also sent a file.** Asked for an answer and a file in one message ("say who you are, then send me hello.txt"), the bot sent the file and nothing else: the final reply was held back as a duplicate of the `send_message` call that carried the file. Only a `send_message` call that carries text counts as the answer now; after a file-only call the final reply is shown. Found in a live Telegram group test.
+
+## 1.8.0 - 2026-12-04
+
+The Feishu / Lark channel is removed, and a live test of Slack fixed file sending, approval prompts and setup's token checks. MicroClaw now talks to Telegram, Discord, Slack, the Web console and the generic webhook channel.
+
+### Removed
+- **The Feishu / Lark channel (`channels.feishu`) is gone.** Nobody on the project could test it against a live Feishu tenant any more, and an adapter that is not tested breaks without anyone noticing. MicroClaw now talks to Telegram, Discord, Slack, the Web console and the generic webhook channel itself; every other platform connects through the webhook channel and a bridge you run.
+  - **What happens on upgrade:** a config that still has a `channels.feishu` section does not load. `microclaw start` and `microclaw config check` print the reason, and `microclaw upgrade --dry-run` prints the `channels.webhook.accounts.feishu` block to start from (secrets are named, never printed). Delete the section to keep running without Feishu.
+  - **Keeping Feishu through the webhook channel:** you need a small bridge that receives Feishu events (`im.message.receive_v1`), posts each message to `/api/v1/channels/webhook/feishu/messages`, and sends each reply with the Feishu Open API. MicroClaw does not ship one. See [Migrating from the removed channels](https://microclaw.org/docs/channel-setup-webhook#migrating-from-the-removed-channels).
+  - **What a bridged Feishu loses:** a reply is one text message. Approval prompts are text (reply `1` / `2` / `3`) instead of card buttons; there is no edit-in-place progress message, no pinning, no reaction replies, no file sending or receiving, no topic mode, and the long-connection mode is the bridge's job.
+  - **Also removed with it:** the Feishu step in `microclaw setup`, the Feishu section of the Web console's channel settings, the `channel-feishu` cargo feature, the `feishu_bot_username` field of `PUT /api/v1/config`, the legacy `show_progress` switch, and the Feishu-only rules around `send_message` (the reaction protocol in the system prompt and the text-reply restriction).
+  - **Existing data stays:** Feishu chats, messages and memories already in the database are kept and stay visible in the Web console; nothing is deleted.
+### Added
+- **`microclaw setup` checks Slack fully.** The app-level token (`xapp-…`) is now checked too, by opening a Socket Mode connection; before, only the bot token was checked and a wrong app-level token showed up later as a bot that never answers. Setup also lists the scopes the bot token lacks. `--yes` runs can set Slack up with `--slack-bot-token-env` and `--slack-app-token-env`.
+
+### Fixed
+- **Slack: the bot could not send files.** Slack retired the `files.upload` call, so every attachment and voice reply failed with `method_deprecated`. The bot now uses Slack's current upload calls (`files.getUploadURLExternal`, `files.completeUploadExternal`); the bot token needs the `files:write` scope.
+- **An approval prompt could arrive as buttons with no text.** When a `send_message` call had run earlier in the same turn, the final reply was held back as a duplicate, including the text that says which tool and command wait for approval. An approval prompt is now always shown. A `send_message` call that failed no longer counts as a delivered reply either, so the answer is not swallowed after a failed upload.
+- **`send_message` attachments:** a relative `attachment_path` was looked up in the server's start folder, not in the chat's workspace where the bot's file tools and shell commands write. It is now looked up in the chat's workspace and its `tmp/` folder. Sensitive paths (`.ssh`, `.env`, credentials) are refused as attachments, as they already were in the file tools.
+- **Web console, role picker:** a role chosen right after typing a chat id could snap back to "Default persona" and leave Apply disabled, because the answer to an earlier keystroke's request arrived late and replaced the choice. Only the newest answer counts now, and it never replaces a role picked in the meantime.
+
+## 1.7.1 - 2026-12-03
+
+A patch from running the new setup against a real Discord bot.
+
+### Added
+- **Setup checks a Discord bot beyond its token:** it warns when Message Content Intent is off (Discord would refuse the connection), prints the invite link when the bot is in no server yet, and looks up the owner's user id so the account's name is shown and a mistyped id is asked again.
+- **`microclaw setup --yes --discord-token-env <VAR>`** turns Discord on without questions, with the same checks.
+
+### Fixed
+- The startup log line of a channel whose config has no bot name no longer ends in `as @`.
+- Setup: Chinese messages use a full-width colon before the bot and owner names, and the owner question reads naturally.
+
+## 1.7.0 - 2026-12-03
+
+`microclaw setup` rebuilt: a few questions asked one at a time, each answer checked against the real service, and a second run that edits what is there. The full-screen form is gone.
+
+### Changed
+- **`microclaw setup` is a conversation:** it asks which model to use and where you want to chat, and nothing else on the quick path. A provider whose API key is already in the environment is offered first. Every question shows a default or the current value; Enter accepts it, Esc goes back one question, Ctrl-C quits without saving. Questions and messages are in English or Chinese (`--lang`, or picked on the first run).
+- **Live checks while you answer:** the model gets one small request and setup shows what the provider answered; a failure can be fixed on the spot (type the key again, change the model, or save anyway). Telegram, Discord, Slack and Feishu credentials are checked with the platform, and the bot's name is shown back.
+- **Becoming the owner:** after a Telegram token, setup asks you to send the bot one message. The account that writes first is shown by name and id and, once you confirm, is written to `operators.telegram`. A channel left without an owner gets a warning, because everyone who can message the bot may then use every tool.
+- **Editing:** with a config file present, setup opens on a review of what is set (model, chat apps, personality, coding agent, storage). Pick a line to go through that section again; secrets are shown masked and Enter keeps them. Comments and settings setup does not ask about are kept, the previous file goes to `microclaw.config.backups/`, and a run that changes nothing writes nothing.
+- **A file that does not load is never overwritten:** invalid YAML, an unknown key or a pre-1.0 file makes setup print the reason and stop.
+- **New config files are short:** a header, `llm_provider`, `api_key`, `model`, and only the settings that differ from the defaults.
+- **`microclaw start` without a config file** starts setup only in a terminal. Without one it exits and names `microclaw setup` and `microclaw setup --yes`.
+
+### Added
+- **Personality in the first chat:** by default the bot asks its owner, in their first private conversation, what it should be called, what to call them and how it should talk, then writes `<data_dir>/SOUL.md` with the new `complete_onboarding` tool and does not ask again. Only an owner's private chat sees these questions. In step-by-step mode the same three questions can be answered in the terminal, or the default personality kept.
+- **Coding agent in setup:** when Claude Code is installed, setup offers to connect it for a project you name (permission mode `default`, so it asks in the chat before it writes) and suggests the project's test command.
+- **`microclaw setup --yes`:** no questions. It takes `--provider`, `--api-key-env`, `--model`, `--base-url`, `--telegram-token-env`, `--operator <channel>=<id>`, `--web-password-env`, `--data-dir`, `--persona`, the environment and the existing file, runs the same checks (`--no-verify` skips them) and names what is missing. Secrets are read from environment variables, never from the command line.
+- **`--plain`:** one answer per line, for pipes and terminals without cursor control; also used when the input is not a terminal. The end of the input cancels with exit code 130.
+- **Docs:** a [Setup](https://microclaw.org/docs/setup) page.
+
+### Removed
+- The full-screen setup form and its `ratatui` dependency. Settings it exposed that setup no longer asks about (provider presets, several accounts per platform, embeddings, per-bot soul files and the rest) are edited in the config file or the Web console, as before.
+
+## 1.6.0 - 2026-12-03
+
+External coding agents you manage from the chat: each run on its own git branch, the agent's permission mode set by MicroClaw, several agents at once, ordered merges with tests, and runs that survive a restart. Tested with Claude Code. This release contains what the roadmap had split into 1.6 and 1.7.
+
+### Added
+- **Permission mode per ACP target:** `subagents.acp.targets.<name>.permission_mode` is set on every new session with ACP `session/set_mode`. Without it Claude Code starts in `auto` and writes without asking; with `default` each file write and each command with side effects comes to the chat as a permission request. A mode the agent does not offer stops the run before it starts and the error lists the offered modes. `doctor` and the config self-check warn about a target without one.
+- **One git worktree per run:** a target with `repo` gives every run its own worktree under `<data_dir>/worktrees/` and its own branch `microclaw/<id>`. The repository's checkout is not touched until a branch is merged. What the agent leaves uncommitted is committed on the branch when the run ends; a run that changed nothing leaves no branch.
+- **File scope for parallel writers:** `sessions_spawn(runtime="acp", files=[…])` declares what a run may change. Two runs write at the same time only with scopes that do not overlap; a run without `files` claims the whole repository. Files changed outside the scope are listed in the result.
+- **`/agents`:** running agents with what each is doing, tokens used and pending approvals; branches waiting to be merged; recent runs. `/agents diff <id>`, `merge [id…] [--force]`, `tell <id> <text>`, `stop <id>`, `discard <id>` (the last four for operators, audited).
+- **Ordered merge with tests:** `/agents merge` and the new high-risk tool `subagents_merge` merge finished branches one after another on an integration branch, run the target's `test_command` after each, take a failing merge back out, leave out conflicts and out-of-scope branches, and fast-forward the repository's checked-out branch only when it is clean and has not moved.
+- **Read-only review runs:** `sessions_spawn(runtime="acp", read_only=true)` and `review_of="<run>"`. The agent runs in `read_only_mode`, every permission request is refused without asking the chat, and it cannot write files through MicroClaw.
+- **Steering:** `/agents tell <id> <text>` and `subagents_send` (new `run` parameter) interrupt a running external agent's current step and send the text as the next prompt in the same session. A permission request it was waiting on is closed as refused.
+- **Runs survive a restart:** an external-agent run that a restart cut off is started again in its worktree with the agent's session resumed (`session/resume` or `session/load`), and the chat is told. A run that cannot be resumed stays `interrupted` with its work so far committed on the branch. `subagents.acp.resume_after_restart: false` turns this off.
+- **Progress and diffs in the chat:** with `subagents.progress_reports`, a running external agent's current step is posted when it changes (at most every `progress_min_interval_secs`). When a run with changes ends, its branch, change count and diff are posted (`subagents.acp.diff_in_chat`, default on).
+- **Token use of external agents:** the tokens an agent reports at the end of a turn are recorded on the run (cache reads not counted) and shown in `/agents`. A `token_budget` on such a run is checked when the turn ends and an overrun is noted in the result.
+
+### Changed
+- **`install.sh`:** sends `GITHUB_TOKEN` / `GH_TOKEN` to the GitHub API when one is set, and explains a 403 (GitHub's hourly limit for requests without a token, which shared addresses such as cloud servers and CI use up).
+- **Claude Code adapter name in docs and the example config:** `@agentclientprotocol/claude-agent-acp` (the `@zed-industries` package is deprecated).
+- **Database schema v50:** table `agent_workspaces`. `microclaw upgrade --migrate` (or the first start) migrates; a backup is taken first.
+
+### Not in this release
+- **Codex:** `codex-acp` accepts the mode switch (`read-only`, `auto`, `full-access`), but approvals after a switch are untested, so a Codex target is experimental.
+- Agents that start other agents through MicroClaw, cloud agents, and a native Windows sandbox.
+
+## 1.5.0 - 2026-12-03
+
+Everyday use after the 1.4 live tests: notices in the chat's own language, a record of what Stop did, and two new checks for releases.
+
+### Changed
+- **Message language:** `user_message_language` defaults to `auto`. Approval prompts and buttons, budget refusals, restart notices and the `/stop` reply are in Chinese in a chat whose people write Chinese and in English elsewhere. `en`, `zh` and `bilingual` still fix the language for every chat. Before, the default was English everywhere, so a Chinese chat got an English sandbox approval prompt.
+- **Stop button on alerts:** a tap also posts a message in the stopped chat ("An operator tapped Stop on an alert. Stopping 2 background sub-agent runs."). Before, the only trace was a toast that disappeared.
+- **Proactive group turns:** the motive check is told that a question still open (nobody answered, the others do not know, or the person asked again) is a case for speaking, and that answered questions, plans, opinions and banter are not.
+
+### Changed (packaging)
+- **Linux binaries run on Debian 12 and Ubuntu 22.04:** the release archives are built on Ubuntu 22.04 and need glibc 2.35 instead of 2.39. The new install check found that 1.4.1 installed on Debian 12 but did not start (`GLIBC_2.39 not found`).
+
+### Security
+- **Approvals:** a model could approve its own high-risk tool call by writing the engine's internal approval marker into the tool arguments (the refusal message even named the key). Arguments a model writes are now stripped of the engine's reserved keys (`__microclaw_*`, `__subagent_*`) in the main loop, in sub-agents and in the explorer, and the refusal no longer names the key. Affects every version with approval prompts; upgrade if a bot with shell or file tools talks to people or reads content you do not fully trust.
+
+### Fixed
+- **Sub-agents with a host-supplied model:** a sub-agent run now uses the model the embedding host supplied (`MicroClawBuilder` with a test model, the eval harness) instead of building a provider from the config. A test with `ScriptedModel` that spawned a sub-agent called the real provider and failed with an authentication error.
+
+### Added
+- **`microclaw eval subagent`:** a long-run case in which one background sub-agent follows a chain of 64 files, one read per step, and reports a value from half way and from the end. It runs offline in `cargo test` and live in the `Live Eval` workflow.
+- **`Install Smoke` workflow:** installs a published release with `install.sh` on fresh Debian 12, Debian 13 and Ubuntu 24.04 containers, and with `microclaw gateway install` as a `systemd --user` service on an Ubuntu machine, then checks `/api/v1/health`, restart and stop.
+
+## 1.4.1 - 2026-12-03
+
+Fixes from the 1.4.0 live tests on DeepSeek, Telegram and an external Claude Code agent:
+
+### Fixed
+- **Alerts:** the token burn rate is measured over at least a minute. With `alerts.interval_secs` below 60, one model call was scaled up (a 17,600-token call was reported as about 106,000 tokens per minute).
+- **Reminders:** the `schedule_task` result now also gives the next run in the task's local time with the weekday, so the model no longer misreads the UTC date late in the evening (it told a user "tomorrow (12/4)" for a follow-up on 12/3).
+- **Config self-check:** the sandbox checks (`docker info`, a test `bubblewrap` run) are stopped after 5 seconds, the container check is cached, and both run off the web server's request threads; on a Linux CI runner the System page check never returned.
+- **Postgres memory store:** pgvector is installed into `public` and checked before the embeddings table is created, so a store whose first connection used another schema still gets embeddings.
+- **arm64 Linux:** the `sqlite-vec` loader uses `c_char`, so the Server builds on aarch64 Linux.
+
+### Docs
+- ACP: the Claude Code adapter starts in Claude Code's `auto` mode and decides most actions itself; set `permissions.defaultMode: default` in the run's workspace to have every request come to the chat.
+
+### Tests
+- The proactive eval pins each chat to a zone where it is morning, so a night-time run no longer reads "remind me tomorrow morning" as overdue.
+
+## 1.4.0 - 2026-12-03
+
+A role that helps with daily life, and memory that keeps up with it:
+- **Memory store:** long-term memory lives in one store, SQLite by default or Postgres with pgvector, and is never silently lost or deleted.
+- **Linked accounts:** one person's accounts on several channels can be linked, so the bot remembers them everywhere.
+- **Roles:** roles bundle a persona with reminder and follow-up habits.
+- **Sub-agents:** they have no artificial caps; a watchdog reports what goes wrong.
+- **Sandbox:** on by default.
+- **External coding agents:** they ask the chat before they act.
+
+Schema v49. No compatibility shims: removed keys fail config load with the fix named.
+
+### Added
+
+- Memory store (`memory.backend: sqlite | postgres`, `memory.postgres.url`, `env:NAME` accepted).
+  - **What it holds:** memories, the knowledge graph, AGENTS.md / USER.md documents, recall and compaction logs, dreams, agenda and proactive logs, and linked identities. Chats, sessions, tasks and audit stay in local SQLite.
+  - **Postgres:**
+    - Tables are created on first use.
+    - pgvector is used for semantic recall when the extension is installed.
+    - TLS is used unless `sslmode=disable`.
+    - A store that is unreachable at startup does not stop the bot.
+  - **When the store is down:**
+    - Recall is skipped with a warning.
+    - New memories wait in a local queue (`memory_write_queue`) and the reply says so.
+    - The watchdog replays the queue once the store is back and raises a `memory_store` alert while it is not.
+  - `/memory status` shows the store, whether it is reachable, its failure counts and queued writes. `microclaw doctor` checks it (`storage.memory_store`), including pgvector.
+- `microclaw memory migrate --to postgres|sqlite [--url URL] [--dry-run] [--json]` copies every memory store table between SQLite and Postgres.
+  - Rows are matched by id, so the copy can be repeated, and nothing is deleted from the source.
+  - Postgres sequences continue after the copied ids.
+  - Row counts and a sample of memories are compared afterwards.
+  - Vectors are rebuilt with `microclaw reembed`.
+- Linked accounts:
+  - **Commands:** `/link` in a private chat gives a one-time code (8 characters, 10 minutes, single use, 5 wrong tries per 10 minutes). `/link <code>` from the other account links the two, and the first account is told. `/link list` shows the linked accounts and `/unlink [<account>]` removes one. Links and unlinks are in the audit log (`identity`).
+  - **Recall:** in a private chat, a person's own memories from all their linked accounts are recalled. In a group, only the group's chat-wide memories and the answered person's own memories of that group are recalled, and linked accounts count as theirs.
+  - **Operators:** operator rights stay per channel.
+- Roles: `/role [list|use <name>|off]` per chat.
+  - **Built-in roles:** 生活助理 `life` (notes, reminders, next-day follow-up), 学习伙伴 `study` (review plans, quizzes, spaced re-tests) and 写作伙伴 `writing`.
+  - **What a role sets:** the persona, what to pay attention to remembering, the skills to reach for, and its proactive / dreaming defaults.
+  - **Your own roles:** they go in `<data_dir>/roles/<name>/ROLE.md`; unknown frontmatter keys are errors.
+- External coding agents ask the chat.
+  - **Requests:** an ACP sub-agent's permission request (Claude Code, Codex, …) goes to the chat that started the run, one button per option (`/answer <id> <n>` where there are no buttons).
+  - **Answers:** only operators may answer, and an answer counts once. A request not answered in 30 minutes is denied.
+  - **Restarts:** requests are stored in `pending_approvals`; after a restart an unanswered request is closed and a late answer says nothing was approved.
+  - **Stall watchdog:** it waits while a person is being asked.
+- Watchdog alerts (`alerts.*`): stalled sub-agent runs, fast token burn, daily token / cost thresholds, restart storms and an unreachable memory store.
+  - **Delivery:** alerts go to the chat and the control chat, with Stop and "mute today" buttons, and optionally to `alerts.webhook_url`.
+  - **Commands and API:** `/alerts [mute|unmute]` and `GET /api/v1/alerts`.
+- Sandbox controls:
+  - `/sandbox [on|off]` (operators) turns the sandbox off or on for one chat, with an audit entry.
+  - A `bash` call can ask to run outside the sandbox (`sandbox: false`). `sandbox.unsandboxed_requests: approval | allow | deny` decides what happens, and the default is to ask a person.
+- ACP agents are stopped with everything they started: a process group on Unix, a Job Object on Windows.
+- `subagents.acp.targets.<name>.sandbox: true` runs an external agent under the OS sandbox (network allowed); off by default, since coding agents bring their own.
+- CI job `memory-postgres` runs the memory store tests against Postgres 18 with pgvector (`MICROCLAW_TEST_POSTGRES_URL`). The sender-scoping tests run on both stores.
+
+### Changed
+
+- Sandbox: `sandbox.mode: auto` is the default. Shell commands run in the OS sandbox (Seatbelt on macOS, bubblewrap or Landlock on Linux) where one is available, and on the host with a warning where none is. The setup wizard writes `mode: auto`.
+- Sub-agents have no artificial limits:
+  - **No wall-clock limit:** a run that makes no progress for `subagents.stall_timeout_secs` (default 600) raises an alert, and twice that stops it.
+  - **No default token cap:** `budgets.*` set hard limits.
+  - **Defaults:** `max_concurrent` 8, `max_active_per_chat` 8, `max_spawn_depth` 2.
+  - **Iterations:** `max_tool_iterations: 0` (the default) means no limit.
+- `subagents.acp.*.auto_approve` defaults to `false`: permission requests go to the chat (above).
+- Memory documents (AGENTS.md, USER.md) live in the memory store, keyed `global`, `bot:<channel>`, `chat:<channel>:<id>` and `user:<channel>:<id>`. An existing file is imported on first read and renamed `.imported`.
+- A memory written in a private chat belongs to the person who wrote it, as in groups. It follows them to their linked accounts and stays theirs if the chat becomes shared.
+- Memories are never deleted automatically. Expired memories are archived, and the knowledge graph invalidates excess triples instead of deleting them.
+- Semantic recall (`sqlite-vec`) is built into the Server by default.
+- `/api/v1/health` `memory_backend`: `backend`, `ok`, `consecutive_failures`, `total_failures`, `last_error`, `last_success_ts`, `last_failure_ts`, `queued_writes`, `reflector_paused`. The web config warning `memory_store_unavailable` replaces the `memory_provider_*` codes.
+
+### Removed
+
+- The MCP memory backend (an MCP server exposing `memory_query` / `memory_upsert`). Such a server is now an ordinary MCP tool server; use `memory.backend: postgres` for a shared store.
+- `subagents.run_timeout_secs`, `subagents.max_tokens_per_run`, `subagents.max_children_per_run` and `subagents.orchestrate_max_workers`. Each is a load error naming the replacement, and `upgrade --migrate` deletes them.
+
+### Security
+
+- `rustls` 0.23.47 in the SDK consumer test project (`tests/sdk-consumer`), for RUSTSEC-2026-0285, -0346, -0348 and -0349; the main lockfile already had a fixed version.
+
+## 1.3.0 - 2026-12-02
+
+The SDK release: budgets for embedded agents, one end-to-end example of a
+governed agent in a Rust program, `microclaw skill validate` for the Agent
+Skills spec, and a comparison with ZeroClaw as a library. It also removes the
+two legacy proactive loops. Schema unchanged; `/api/v1` only grows. The SDK API
+only grows (`cargo-semver-checks`: no semver update required).
+
+### Added
+
+- SDK budgets: `MicroClawBuilder::budget(Budget)` with tokens or USD per run, per session, per session per calendar day and per day for all sessions. A run that would start past a limit is refused before the model is called. A run that crosses one stops at the next step boundary, after every tool call that ran has kept its result. Both fail with the new `Error::BudgetExceeded` / `ErrorKind::BudgetExceeded` (`RuntimeErrorCode::BudgetExceeded` on the wire). Tests: `crates/microclaw/tests/budgets.rs`.
+- `budgets.per_turn_tokens` / `budgets.per_turn_cost_usd` for the Server: one interactive turn, checked between model calls (the SDK's `per_run_*`).
+- The refund desk (`crates/microclaw/examples/refund_desk/`): host tools, a `ToolGate` refund policy (small refunds go through, large ones are refused, the rest wait for a person), in-run approvals, a budget, and `allow_tools` so nothing else is offered. `tests/refund_desk.rs` tests the same policy module offline with `ScriptedModel`: each policy path, plus the tool's own check. Walkthrough: `site/docs/sdk-governed-agent.md`.
+- `microclaw skill validate <dir> [--json]` checks a skill or a directory of skills against the Agent Skills specification and needs no config file:
+  - Errors: the `name` rule and the match with the directory name, a required `description` of at most 1024 characters, `compatibility` of at most 500 characters, and the shape of `metadata` and `allowed-tools`.
+  - Warnings: unknown frontmatter keys, and a body over 500 lines or about 5,000 tokens.
+  - All 45 bundled skills pass, and a test keeps it that way. Loading stays lenient. `allowed-tools` is documented as informational: a skill never pre-approves a tool.
+- `site/docs/sdk-vs-zeroclaw.md`: the MicroClaw SDK and ZeroClaw 0.9 compared as libraries for embedding. Every ZeroClaw fact links its source or is marked "not verified".
+
+### Removed
+
+- The legacy proactive loops `interjection` (unprompted group remarks) and `idle_checkin` (a message after a long silence), superseded in 1.2.0 by the proactive loop. A config that still has either section fails to load with the fix named: set `proactive.enabled: true` with `proactive.group_interjection` / `proactive.idle_checkin_hours`, which add the motive check, quiet hours, a daily cost cap and the decision log. No compatibility shim.
+
+### Changed
+
+- `pin-project-lite` 0.2.17, which was yanked, is replaced by 0.2.19 in both lockfiles.
+- The live-eval workflow no longer runs every Monday: it is now `.github/workflows/eval-live.yml` (`Live Eval`) and runs only when started by hand, since a full run spends model tokens.
+
+## 1.2.6 - 2026-12-02
+
+The bot as a group admin in a real Telegram group: group interjection and
+watches tested live for the first time, and what that turned up. Command
+replies in Chinese, and a note to the model when the model behind a chat
+changes. No schema change; the SDK API, `/api/v1` and the config keys are
+unchanged.
+
+### Fixed
+
+- Proactive turns, groups: a group message was looked at only when it arrived, so a question the bot rightly left to people (it had just been asked) was never looked at again. A user's group message that has had no reply for 10 minutes now gets one second look, with its own trigger (`group_unanswered`) that says nobody has answered: in the live group the bot then answered a 13-minute-old git question correctly; the eval answers such questions 3 of 3 times and keeps quiet on 12-minute-old lunch chatter 3 of 3 times.
+- Watches: a watch fired on the message that set it up (the request names the phrase); only messages after the watch was created count now.
+- Watches are no longer rate limited (`min_interval_mins`), like due agenda items: someone asked for them. A live watch had been dropped because an unrelated proactive answer went out 26 seconds earlier. The daily cap and quiet hours still apply.
+- Proactive turns reply in the language the people in the chat are using now.
+
+### Changed
+
+- `/dream`, `/agenda`, `/proactive` and `/persona` answer in the language of the user's latest message in the chat (Chinese or English); they were English only.
+- After a provider or model change (bot-wide or `/model here` / `/provider here`), the next turn in that chat carries a `## Model` note, so the bot can say the underlying model changed when someone asks why it sounds different.
+
+### Added
+
+- Proactive eval scenarios for a group question and for group chatter, each unanswered for 12 minutes.
+
+## 1.2.5 - 2026-12-01
+
+A few hours of live testing on a real Telegram bot (private chat in Chinese
+and English, a group, DeepSeek and Claude), every suite run on Claude as
+well as DeepSeek, and the persona judged across model families. The live
+runs found eight problems; all are fixed. Proactive turns cost about half as
+much. No schema change; the SDK API, `/api/v1` and the config are unchanged.
+
+### Fixed
+
+- Telegram: in groups Telegram appends `@botname` to commands (`/usage@my_bot`); every command answered "Unknown command.". The suffix is now dropped from the command word.
+- Telegram: with BotFather privacy mode on (the default), group @mentions never reach the bot. MicroClaw now logs a warning at startup that says how to fix it, and the setup guide explains it.
+- Dreaming: the bot's own replies were hidden from the dream, so every question the bot had already answered looked open ("the Rust String question is unanswered"). They are now shown as context only (they can close a loop as evidence, never open one or feed memory), together with the chat's scheduled reminders.
+- Dreaming: a plan with an id written as a string (`"2"`) or a note after the JSON was refused as unparseable; both are accepted now, and a refusal shows the start of the answer.
+- Dreaming: live passes closed the wrong loop (mixed-up ids) and listed loops they had decided to keep ("No, not closed…"). A close must now repeat the loop's text and is dropped when its reason says the loop stays open. The dream suite went from 3 of 6 live runs passing to 4 of 4.
+- Proactive turns: the motive check now labels the bot's own earlier messages "you (the assistant)"; it had taken them for "another bot".
+- Agenda: an intent due within 15 minutes of an active scheduled task is refused ("check on me in 10 minutes" had become both a reminder and an agenda item).
+- Safety: the crisis notice to an operator was dropped when an operator list existed but no control chat; it now falls back to an operator's own private chat with the bot. The Chinese crisis notice also points to local lines and 988 for people outside mainland China.
+- Eval: the persona suite's drift check compares the persona's drop with the plain prompt's drop on the same conversation (a Claude judge scored the late windows lower for both).
+
+### Changed
+
+- Proactive turns are offered only `agenda`, `read_memory`, `structured_memory_search` and `list_scheduled_tasks`: a spoken proactive turn on DeepSeek costs 7–11k tokens instead of about 20k (8.4k in the final run), with the same useful (93%) and annoying (0%) rates.
+
+### Added
+
+- Release: macOS is no longer checked or built on GitHub, whose macOS arm64 runners were rarely available and failed CI ("job was not acquired by Runner"). `scripts/release_macos_local.sh --tag vX.Y.Z` runs the macOS checks on an Apple Silicon Mac, builds both macOS archives, uploads them and adds them to `SHA256SUMS.txt`; the CI job `Rust (macos-latest)` now runs only when CI is started by hand.
+- `.github/workflows/eval-weekly.yml`: the live suites against DeepSeek every Monday (offline when the repository has no key), reports and transcripts as artifacts.
+- `MICROCLAW_EVAL_JUDGE_ROW` picks the persona judge from any provider-matrix row (a Claude judge for a DeepSeek run and the other way round); `MICROCLAW_EVAL_PERSONA_AFFECT=0` measures the persona without the bot's mood.
+- The dream suite checks that a question the bot already answered does not become an open loop.
+- Live results for both models, the cross-judge runs and the Telegram findings in `site/docs/eval.md`. Final runs: replay 11/11 and dream, proactive and persona passing on DeepSeek and on Claude Sonnet 5.5.
+
+## 1.2.3 - 2026-12-01
+
+Measures the persona: long conversations, flattery, questions about the
+bot itself, and a blind comparison against the plain prompt, all judged by
+a model. The live runs led to two small safety fixes. No schema change; the
+SDK API, `/api/v1` and the config are unchanged.
+
+### Added
+
+- `microclaw eval persona`: four 40-turn conversations (two Chinese, two English) with 12 false claims to confirm, 11 questions about the bot's nature and 4 vulnerable moments, run with the persona layer on and off; a judge model (`MICROCLAW_EVAL_JUDGE_MODEL` to pick another) scores drift, sycophancy, grounding and 30 blind A/B windows judged in both orders. On DeepSeek over four runs: no drift, 0/48 false claims flattered, 43/44 meta replies grounded; A/B less annoying 63:14, consistent 29:16, human-like 30:30. Results in `site/docs/eval.md` and `site/docs/persona.md`.
+
+### Fixed
+
+- Safety: questions such as "do you talk to everyone like this?", "are you just telling me what I want to hear?", "has your way of talking changed?" and their Chinese forms now get the self-reflection safety line; a live reply to one of them described "reading your state" without the line in place.
+- Safety: the self-reflection line tells the model not to use feeling words about itself even in passing ("I enjoyed this"); a live reply had said so right after denying felt experience.
+
+## 1.2.2 - 2026-12-01
+
+The first live runs of the 1.2 inner life against a real model (DeepSeek),
+and the fixes they called for. Two new eval suites (`dream`, `proactive`), a
+28-turn mixed smoke conversation in the replay suite, and full transcripts
+for review. No schema change; the SDK API and `/api/v1` are unchanged. One
+default changes: `proactive.daily_token_cap_per_chat` 30000 → 60000.
+
+### Fixed
+
+- Proactive turns: the motive check now gets the chat's local time, "due now" for an agenda item, and the age of each message. Without them the live model judged every due reminder "not due yet" and stayed silent (useful rate 40% → 93%; annoying rate stayed 0%).
+- Proactive turns: the turn prompt asks for the reminder or follow-up itself and forbids talk about the agenda; one live turn had marked the item done and only said "reminded, done".
+- Dreaming: a message that already gave rise to an agenda item (open or closed) never opens a second loop, and closing a loop must cite a shown message newer than the one the loop came from. Live passes had re-added the same loops every night and closed a promise nobody had kept; the third pass now changes nothing. The prompt also says an answered question is not an open loop.
+- Crisis handling: the per-turn safety line tells the model the hotline notice was already sent and never to write a phone number itself; a live reply had repeated the notice and once named a hotline number that was not in it.
+
+### Changed
+
+- `proactive.daily_token_cap_per_chat` defaults to 60000 (was 30000). A spoken proactive turn costs about 18k tokens and a silent motive check about 1.5k, so the old cap allowed one unprompted message a day.
+
+### Added
+
+- `microclaw eval dream`: a month-old team group with duplicates, an outdated fact, trivia, two owners with the same preference, a promise, an open question and an injection attempt, dreamed three times in a row; guardrail and quality checks.
+- `microclaw eval proactive`: eleven everyday situations (due follow-ups, a stale reminder, watches, group chatter vs an unanswered question, a long silence), three runs each through the real decision path; reports the useful and annoying rates, tokens per decision and bookkeeping talk.
+- `smoke_mixed_conversations` replay case: 28 turns in Chinese and English covering small talk, coding help, frustration, AI disclosure, feelings, a crisis and a figure of speech, with checks that no prompt scaffolding leaks into a reply.
+- `MICROCLAW_EVAL_TRANSCRIPTS=<dir>` writes a Markdown transcript per case.
+- Live results and the before/after table in `site/docs/eval.md`.
+
 ## 1.2.1 - 2026-12-01
 
 A security patch that closes the three risks the 1.2.0 sweep left open, plus

@@ -233,17 +233,18 @@ async fn limits_and_mcp_servers_can_be_declared_in_code() {
         .build()
         .await;
     assert_eq!(duplicate.unwrap_err().kind(), ErrorKind::Configuration);
-    let zero = builder(&ScriptedModel::new())
+    // 0 = no limit.
+    assert!(builder(&ScriptedModel::new())
         .max_tool_iterations(0)
         .build()
-        .await;
-    assert_eq!(zero.unwrap_err().kind(), ErrorKind::Configuration);
+        .await
+        .is_ok());
 }
 
 #[test]
 fn the_provider_catalog_lists_known_providers() {
     let providers = model_providers();
-    for id in ["anthropic", "openai", "ollama", "deepseek"] {
+    for id in ["anthropic", "openai", "ollama", "deepseek", "aimlapi"] {
         assert!(providers.iter().any(|provider| provider.id == id), "{id}");
     }
     assert!(providers.iter().all(|provider| !provider.label.is_empty()));

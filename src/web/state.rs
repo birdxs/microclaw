@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_stream_send_message_tool_does_not_store_final_response_twice() {
+    async fn test_send_stream_stores_a_final_response_that_differs_from_send_message() {
         let web_state = test_web_state(
             Box::new(SendMessageThenAnswerLlm {
                 calls: AtomicUsize::new(0),
@@ -606,8 +606,10 @@ mod tests {
             .await
             .unwrap();
         let bot_rows: Vec<_> = rows.into_iter().filter(|m| m.is_from_bot).collect();
-        assert_eq!(bot_rows.len(), 1);
-        assert_eq!(bot_rows[0].content, "tool reply");
+        // `send_message` sent a first message; the final reply says something
+        // else, so both are part of the chat.
+        let contents: Vec<&str> = bot_rows.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, ["tool reply", "final reply"]);
     }
 
     #[tokio::test]
@@ -1949,14 +1951,8 @@ mod tests {
     #[tokio::test]
     async fn test_config_self_check_detects_otlp_missing_endpoint() {
         let mut cfg = test_config_template();
-        cfg.channels.insert(
-            "observability".to_string(),
-            serde_yaml::to_value(serde_json::json!({
-                "otlp_enabled": true,
-                "otlp_retry_max_attempts": 1
-            }))
-            .unwrap(),
-        );
+        cfg.observability =
+            Some(serde_yaml::to_value(serde_json::json!({"otlp_enabled": true})).unwrap());
         let state = test_state_with_config(Box::new(DummyLlm), cfg);
         let web_state = test_web_state_from_app_state(state, WebLimits::default());
         let app = build_router(web_state);
@@ -1980,11 +1976,7 @@ mod tests {
         let has_missing_endpoint = warnings.iter().any(|w| {
             w.get("code").and_then(|v| v.as_str()) == Some("otlp_enabled_without_endpoint")
         });
-        let has_low_retry = warnings
-            .iter()
-            .any(|w| w.get("code").and_then(|v| v.as_str()) == Some("otlp_retry_attempts_too_low"));
         assert!(has_missing_endpoint);
-        assert!(has_low_retry);
     }
 
     #[tokio::test]

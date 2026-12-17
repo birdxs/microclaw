@@ -36,8 +36,8 @@ channels:
   only. `≈` means every call of the turn was priced, `≥` that some were not.
 - The footer is shown, never stored: the model does not read it back in
   later turns.
-- On channels that split long replies (Telegram 4096, Discord 2000, Slack and
-  Feishu 4000 characters) the footer is appended to the last part.
+- On channels that split long replies (Telegram 4096, Discord 2000, Slack 4000
+  characters) the footer is appended to the last part.
   When that part is already full, the footer goes on the line right after it.
 - The Web console shows the footer as a subtle line under the reply (from the
   `usage` field of the run's `done` event) instead of in the text.
@@ -80,13 +80,15 @@ budgets:
   per_chat_daily_cost_usd: 1.0
   per_session_tokens: 0            # one chat session, until /reset
   per_session_cost_usd: 0
+  per_turn_tokens: 200000          # one turn, checked between model calls (1.3)
+  per_turn_cost_usd: 0
   per_task_run_tokens: 100000      # one scheduled task run
   per_task_run_cost_usd: 0.25
   exempt_control_chats: true       # control chats skip per-chat/session limits
 ```
 
 `0` turns a limit off (the default for all of them). A day is a calendar day
-in the configured `timezone`. Cost limits count only usage of priced models.
+in the configured timezone (`override_timezone`, else the system timezone). Cost limits count only usage of priced models.
 
 - **Before a turn** the limits are checked; a turn over a limit is not
   started and the chat gets one line saying which limit and how far usage

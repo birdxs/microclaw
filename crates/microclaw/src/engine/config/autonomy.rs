@@ -88,74 +88,6 @@ impl Default for HeartbeatConfig {
     }
 }
 
-pub(crate) fn default_idle_checkin_idle_hours() -> u64 {
-    24
-}
-
-pub(crate) fn default_idle_checkin_min_interval_hours() -> u64 {
-    24
-}
-
-/// Proactive "long-silence" check-in: after a chat has been quiet for a while,
-/// optionally let the bot reach out IF it has something genuinely useful to say
-/// (a pending follow-up, a due reminder). OFF by default — it is outward-facing
-/// and uses an LLM call per idle chat.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IdleCheckinConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Only consider a chat idle after this many hours with no messages.
-    #[serde(default = "default_idle_checkin_idle_hours")]
-    pub idle_hours: u64,
-    /// At most one check-in per chat per this many hours.
-    #[serde(default = "default_idle_checkin_min_interval_hours")]
-    pub min_interval_hours: u64,
-}
-
-impl Default for IdleCheckinConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            idle_hours: default_idle_checkin_idle_hours(),
-            min_interval_hours: default_idle_checkin_min_interval_hours(),
-        }
-    }
-}
-
-pub(crate) fn default_interjection_min_interval_secs() -> u64 {
-    900
-}
-
-pub(crate) fn default_interjection_lookback_mins() -> u64 {
-    10
-}
-
-/// "Inner thoughts" interjection: in an active group chat where the bot was NOT
-/// addressed, occasionally evaluate whether it has a genuinely valuable thing to
-/// say and, if so, chime in once. OFF by default — it speaks unprompted in
-/// group conversations and uses an LLM call per evaluation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct InterjectionConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Minimum seconds between unprompted interjections per chat.
-    #[serde(default = "default_interjection_min_interval_secs")]
-    pub min_interval_secs: u64,
-    /// Only consider chats with non-bot messages in the last this-many minutes.
-    #[serde(default = "default_interjection_lookback_mins")]
-    pub lookback_mins: u64,
-}
-
-impl Default for InterjectionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            min_interval_secs: default_interjection_min_interval_secs(),
-            lookback_mins: default_interjection_lookback_mins(),
-        }
-    }
-}
-
 pub(crate) fn default_affect_half_life_hours() -> f64 {
     6.0
 }
@@ -184,7 +116,7 @@ impl Default for AffectConfig {
 
 /// Persona layer on top of SOUL.md: per-turn expression variation, the bot's
 /// own mood and running jokes ("rapport" memories). Applies only to
-/// interactive turns on chat channels (telegram, discord, slack, feishu, web,
+/// interactive turns on chat channels (telegram, discord, slack, web,
 /// webhook, plus `extra_channels`); never to scheduled runs, ACP, headless or
 /// embedded callers unless listed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,8 +154,7 @@ impl Default for PersonaConfig {
 }
 
 /// Chat channels the persona layer may apply to.
-const PERSONA_CHAT_CHANNELS: &[&str] =
-    &["telegram", "discord", "slack", "feishu", "web", "webhook"];
+const PERSONA_CHAT_CHANNELS: &[&str] = &["telegram", "discord", "slack", "web", "webhook"];
 
 impl PersonaConfig {
     /// Whether the persona layer applies to this caller channel instance.
@@ -397,7 +328,10 @@ fn default_proactive_threshold() -> f64 {
     0.7
 }
 fn default_proactive_daily_tokens() -> i64 {
-    30_000
+    // 1.2.2 live runs: a motive check costs about 1.5k tokens, a spoken
+    // turn about 18k (system prompt and tools), so 60k allows about three
+    // unprompted messages a day; 30k allowed one.
+    60_000
 }
 fn default_proactive_min_interval_mins() -> u64 {
     60

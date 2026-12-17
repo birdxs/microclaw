@@ -6,19 +6,35 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use super::{authorize_chat_access, schema_object, Tool, ToolResult};
+use crate::engine::config::WorkingDirIsolation;
 use crate::engine::internal::channels::channel::{
-    deliver_and_store_bot_message, enforce_channel_policy, get_required_chat_routing,
+    deliver_and_store_bot_message_with_status, enforce_channel_policy, get_required_chat_routing,
+    DeliveryOutcome,
 };
 use crate::engine::internal::channels::channel_adapter::ChannelRegistry;
 use crate::engine::internal::storage::db::{call_blocking, Database, StoredMessage};
-use crate::engine::internal::tool_runtime::runtime::auth_context_from_input;
 use crate::protocol::llm_types::ToolDefinition;
+
+/// What the model is told about a text send. A queued message has not
+/// reached the chat yet, and sending it again would deliver it twice.
+fn text_outcome_message(outcome: &DeliveryOutcome) -> String {
+    match outcome {
+        DeliveryOutcome::Delivered => "Message sent successfully.".to_string(),
+        DeliveryOutcome::Queued { .. } => "The message could not be delivered right now. It is \
+             queued and will be retried automatically, so it may arrive late: do not send it \
+             again, and do not tell the user it has arrived."
+            .to_string(),
+    }
+}
 
 pub struct SendMessageTool {
     registry: Arc<ChannelRegistry>,
     db: Arc<Database>,
     default_bot_username: String,
     channel_bot_usernames: std::collections::HashMap<String, String>,
+    /// Where the chat's file tools work; `None` keeps relative attachment
+    /// paths relative to the process.
+    workspace: Option<(PathBuf, WorkingDirIsolation)>,
 }
 
 impl SendMessageTool {
@@ -33,6 +49,37 @@ impl SendMessageTool {
             db,
             default_bot_username,
             channel_bot_usernames,
+            workspace: None,
+        }
+    }
+
+    /// Resolve relative attachment paths the way the chat's file tools do.
+    pub fn with_working_dir(mut self, working_dir: &str, isolation: WorkingDirIsolation) -> Self {
+        self.workspace = Some((PathBuf::from(working_dir), isolation));
+        self
+    }
+
+    /// The file an `attachment_path` names. A relative path is looked up in
+    /// the chat's workspace and then in its `tmp/` folder, where `bash`
+    /// commands run.
+    fn attachment_file(&self, path: &str, input: &serde_json::Value) -> PathBuf {
+        let given = PathBuf::from(path);
+        if given.is_absolute() {
+            return given;
+        }
+        let Some((root, isolation)) = self.workspace.as_ref() else {
+            return given;
+        };
+        let base = super::resolve_tool_working_dir(root, *isolation, input);
+        let direct = base.join(&given);
+        if direct.is_file() {
+            return direct;
+        }
+        let scratch = base.join("tmp").join(&given);
+        if scratch.is_file() {
+            scratch
+        } else {
+            direct
         }
     }
 
@@ -68,88 +115,6 @@ impl SendMessageTool {
             .map_err(|e| format!("Failed to resolve external chat id: {e}"))?;
         Ok(external.unwrap_or_else(|| chat_id.to_string()))
     }
-
-    fn is_feishu_reaction_protocol_like_text(text: &str) -> bool {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-
-        let lowered = trimmed.to_ascii_lowercase();
-        if lowered.starts_with("reaction-only:")
-            || lowered.starts_with("react-only:")
-            || lowered.starts_with("reaction:")
-            || lowered.starts_with("react:")
-            || lowered.starts_with("[reaction:")
-            || lowered.starts_with("[react:")
-        {
-            return true;
-        }
-
-        // Common lone reaction tokens/chars that should not be emitted as plain text via send_message.
-        matches!(
-            trimmed,
-            "👍" | "👎"
-                | "👏"
-                | "🙏"
-                | "❤️"
-                | "❤"
-                | "💔"
-                | "🔥"
-                | "🎉"
-                | "😄"
-                | "😀"
-                | "🙂"
-                | "😊"
-                | "😂"
-                | "🤣"
-                | "😭"
-                | "😢"
-                | "😡"
-                | "😠"
-                | "🤝"
-                | "🚀"
-                | "💯"
-                | "🙈"
-                | "👌"
-                | ":+1:"
-                | ":-1:"
-                | ":clap:"
-                | ":pray:"
-                | ":heart:"
-                | ":broken_heart:"
-                | ":fire:"
-                | ":tada:"
-                | ":smile:"
-                | ":joy:"
-                | ":sob:"
-                | ":rage:"
-                | "THUMBSUP"
-                | "THUMBSDOWN"
-                | "CLAP"
-                | "THANKS"
-                | "HEART"
-                | "BROKENHEART"
-                | "Fire"
-                | "PARTY"
-                | "SMILE"
-                | "TearsofJoy"
-                | "SOB"
-                | "RAGE"
-                | "FISTBUMP"
-                | "ROCKET"
-                | "100"
-                | "LetMeSee"
-                | "OK"
-                | "LOVE"
-                | "HAPPY"
-                | "WINK"
-                | "YEAH"
-                | "STRONG"
-                | "TOP"
-                | "NO1"
-        )
-    }
 }
 
 #[async_trait]
@@ -161,7 +126,7 @@ impl Tool for SendMessageTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "send_message".into(),
-            description: "Send a message mid-conversation. Supports text for all channels, and attachments for Telegram/Discord/Slack/Feishu via attachment_path.".into(),
+            description: "Send a message mid-conversation. Supports text for all channels, and attachments for Telegram/Discord/Slack via attachment_path.".into(),
             input_schema: schema_object(
                 json!({
                     "chat_id": {
@@ -212,19 +177,6 @@ impl Tool for SendMessageTool {
             return ToolResult::error("Provide text and/or attachment_path".into());
         }
 
-        if let Some(auth) = auth_context_from_input(&input) {
-            if (auth.caller_channel.starts_with("feishu")
-                || auth.caller_channel.starts_with("lark"))
-                && attachment_path.is_none()
-                && Self::is_feishu_reaction_protocol_like_text(&text)
-            {
-                return ToolResult::error(
-                    "Feishu guardrail: do not send reaction protocol text via send_message; return final assistant text instead.".into(),
-                )
-                .with_error_type("feishu_reaction_protocol_text");
-            }
-        }
-
         info!(
             "send_message start: chat_id={}, has_text={}, has_attachment={}",
             chat_id,
@@ -253,7 +205,12 @@ impl Tool for SendMessageTool {
                 chat_id, routing.channel_name, path
             );
 
-            let file_path = PathBuf::from(&path);
+            let file_path = self.attachment_file(&path, &input);
+            if let Err(msg) = crate::engine::internal::tool_runtime::path_guard::check_path(
+                &file_path.to_string_lossy(),
+            ) {
+                return ToolResult::error(msg);
+            }
             if !file_path.is_file() {
                 warn!(
                     "send_message attachment missing: chat_id={}, path={}, current_dir={}",
@@ -268,6 +225,9 @@ impl Tool for SendMessageTool {
                 ));
             }
 
+            // With a caption, `text` is a message of its own: it is sent
+            // after the file instead of being dropped.
+            let text_after_file = (caption.is_some() && !text.is_empty()).then(|| text.clone());
             let used_caption = caption.or_else(|| {
                 if text.is_empty() {
                     None
@@ -303,12 +263,34 @@ impl Tool for SendMessageTool {
                         file_path.display()
                     );
                     let sender_name = self.bot_username_for_channel(&routing.channel_name);
-                    if let Err(e) = self.store_bot_message(chat_id, sender_name, content).await {
+                    if let Err(e) = self
+                        .store_bot_message(chat_id, sender_name.clone(), content)
+                        .await
+                    {
                         warn!(
                             "send_message store_bot_message failed: chat_id={}, error={}",
                             chat_id, e
                         );
                         return ToolResult::error(e);
+                    }
+                    if let Some(text) = text_after_file {
+                        return match deliver_and_store_bot_message_with_status(
+                            &self.registry,
+                            self.db.clone(),
+                            &sender_name,
+                            chat_id,
+                            &text,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => ToolResult::success(format!(
+                                "Attachment sent successfully. {}",
+                                text_outcome_message(&outcome)
+                            )),
+                            Err(e) => ToolResult::error(format!(
+                                "The attachment was sent, but the text was not: {e}"
+                            )),
+                        };
                     }
                     ToolResult::success("Attachment sent successfully.".into())
                 }
@@ -328,7 +310,7 @@ impl Tool for SendMessageTool {
                     Ok(routing) => self.bot_username_for_channel(&routing.channel_name),
                     Err(_) => self.default_bot_username.clone(),
                 };
-            match deliver_and_store_bot_message(
+            match deliver_and_store_bot_message_with_status(
                 &self.registry,
                 self.db.clone(),
                 &sender_name,
@@ -337,9 +319,17 @@ impl Tool for SendMessageTool {
             )
             .await
             {
-                Ok(_) => {
-                    info!("send_message text sent: chat_id={}", chat_id);
-                    ToolResult::success("Message sent successfully.".into())
+                Ok(outcome) => {
+                    info!(
+                        "send_message text {}: chat_id={}",
+                        if matches!(outcome, DeliveryOutcome::Delivered) {
+                            "sent"
+                        } else {
+                            "queued for retry"
+                        },
+                        chat_id
+                    );
+                    ToolResult::success(text_outcome_message(&outcome))
                 }
                 Err(e) => {
                     warn!(
@@ -392,7 +382,6 @@ mod tests {
             match self.name.as_str() {
                 "web" => vec![("web", ConversationKind::Private)],
                 "telegram" | "telegram.sales" => vec![("private", ConversationKind::Private)],
-                "feishu" => vec![("feishu_dm", ConversationKind::Private)],
                 _ => Vec::new(),
             }
         }
@@ -596,40 +585,65 @@ mod tests {
         assert!(result.content.contains("not supported for web"));
         cleanup(&dir);
     }
+    fn registry_with(name: &str) -> Arc<ChannelRegistry> {
+        let mut registry = ChannelRegistry::new();
+        registry.register(Arc::new(LocalOnlyAdapter { name: name.into() }));
+        Arc::new(registry)
+    }
 
     #[tokio::test]
-    async fn test_feishu_reaction_guard_allows_attachment_send() {
+    async fn a_relative_attachment_is_found_in_the_chat_workspace_and_its_tmp_folder() {
         let (db, dir) = test_db();
-        let chat_id = db
-            .resolve_or_create_chat_id("feishu", "chat-1", Some("feishu"), "feishu_dm")
-            .unwrap();
-
-        let attachment = dir.join("sample.txt");
-        std::fs::write(&attachment, "hello").unwrap();
-
-        let mut registry = ChannelRegistry::new();
-        registry.register(Arc::new(LocalOnlyAdapter {
-            name: "feishu".to_string(),
-        }));
+        db.upsert_chat(7, Some("tg-7"), "private").unwrap();
+        let work = dir.join("work");
         let tool = SendMessageTool::new(
-            Arc::new(registry),
+            registry_with("telegram"),
+            db,
+            "bot".into(),
+            std::collections::HashMap::new(),
+        )
+        .with_working_dir(&work.to_string_lossy(), WorkingDirIsolation::Shared);
+
+        let base = crate::engine::tools::resolve_tool_working_dir(
+            &work,
+            WorkingDirIsolation::Shared,
+            &json!({}),
+        );
+        std::fs::create_dir_all(base.join("tmp")).unwrap();
+        std::fs::write(base.join("report.txt"), "a").unwrap();
+        std::fs::write(base.join("tmp").join("scratch.txt"), "b").unwrap();
+
+        for name in ["report.txt", "scratch.txt"] {
+            let result = tool
+                .execute(json!({ "chat_id": 7, "attachment_path": name }))
+                .await;
+            assert!(!result.is_error, "{name}: {}", result.content);
+        }
+        let missing = tool
+            .execute(json!({ "chat_id": 7, "attachment_path": "nope.txt" }))
+            .await;
+        assert!(missing.is_error);
+        assert!(missing.content.contains("not found"), "{}", missing.content);
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_sensitive_file_is_not_sent_as_an_attachment() {
+        let (db, dir) = test_db();
+        db.upsert_chat(7, Some("tg-7"), "private").unwrap();
+        let secret = dir.join(".ssh").join("id_rsa");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "key").unwrap();
+        let tool = SendMessageTool::new(
+            registry_with("telegram"),
             db,
             "bot".into(),
             std::collections::HashMap::new(),
         );
         let result = tool
-            .execute(json!({
-                "chat_id": chat_id,
-                "text": "reaction-only: 👍",
-                "attachment_path": attachment.to_string_lossy(),
-                "__microclaw_auth": {
-                    "caller_chat_id": chat_id,
-                    "caller_channel": "feishu",
-                    "control_chat_ids": []
-                }
-            }))
+            .execute(json!({ "chat_id": 7, "attachment_path": secret.to_string_lossy() }))
             .await;
-        assert!(!result.is_error, "{}", result.content);
+        assert!(result.is_error, "{}", result.content);
         cleanup(&dir);
     }
 }

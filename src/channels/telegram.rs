@@ -265,8 +265,13 @@ impl ChannelAdapter for TelegramAdapter {
     async fn send_text(&self, external_chat_id: &str, text: &str) -> Result<(), String> {
         let (telegram_chat_id, thread_id) =
             Self::parse_telegram_external_chat_id(external_chat_id)?;
-        send_response(&self.bot, telegram_chat_id, text, thread_id, None).await;
-        Ok(())
+        // The result decides whether the caller records the message as
+        // delivered or queues it for a retry.
+        if send_response(&self.bot, telegram_chat_id, text, thread_id, None).await {
+            Ok(())
+        } else {
+            Err("Telegram rejected at least one part of the message".to_string())
+        }
     }
 
     fn capabilities(&self) -> ChannelCapabilities {
@@ -319,17 +324,23 @@ impl ChannelAdapter for TelegramAdapter {
         ctx: &OutboundContext,
     ) -> Result<Option<String>, String> {
         let (chat, thread, reply_to) = Self::target(external_chat_id, ctx)?;
-        let mut req = self.bot.send_message(chat, text);
-        if let Some(tid) = thread {
-            req = req.message_thread_id(tid);
+        // A long notice (a command's answer, a diff) is sent in parts like
+        // any other text; the id of the first part is the one to edit.
+        let mut first_id = None;
+        for (index, part) in split_response_text(text).iter().enumerate() {
+            let mut req = self.bot.send_message(chat, part);
+            if let Some(tid) = thread {
+                req = req.message_thread_id(tid);
+            }
+            if let (0, Some(reply_id)) = (index, reply_to) {
+                req = req.reply_parameters(ReplyParameters::new(reply_id));
+            }
+            let sent = req
+                .await
+                .map_err(|e| format!("Telegram send failed: {e}"))?;
+            first_id.get_or_insert_with(|| sent.id.0.to_string());
         }
-        if let Some(reply_id) = reply_to {
-            req = req.reply_parameters(ReplyParameters::new(reply_id));
-        }
-        let sent = req
-            .await
-            .map_err(|e| format!("Telegram send failed: {e}"))?;
-        Ok(Some(sent.id.0.to_string()))
+        Ok(first_id)
     }
 
     async fn edit_text(
@@ -562,9 +573,10 @@ impl ChannelDescriptor for TelegramChannel {
                     bot.clone(),
                     tg_cfg.clone(),
                 ));
-                let summary = format!(
-                    "Telegram bot adapter '{}' as @{}",
-                    ctx.channel_name, ctx.bot_username
+                let summary = crate::channels::registry::adapter_summary(
+                    "Telegram",
+                    &ctx.channel_name,
+                    &ctx.bot_username,
                 );
                 let model = ctx.model.clone();
                 ChannelRuntime::new(
@@ -745,11 +757,16 @@ fn microclaw_command_menu() -> Vec<BotCommand> {
         ("learn", "Distill this session into a reusable skill"),
         ("user", "View or clear your USER.md profile"),
         ("usage", "Token usage report for this chat"),
+        ("alerts", "Recent watchdog alerts; mute for today"),
+        ("sandbox", "Whether shell commands here run in the sandbox"),
         ("persona", "Show my persona, mood and reply style"),
+        ("role", "Switch my role here (life, study, writing)"),
         ("dream", "Memory tidying while the chat is quiet"),
         ("agenda", "What I mean to do in this chat"),
         ("proactive", "Whether I may speak first here"),
         ("memory", "List, explain, fix or forget memories"),
+        ("link", "Link your accounts on other channels"),
+        ("unlink", "Unlink one of your accounts"),
         ("timezone", "Show or set this chat's timezone"),
         ("rewind", "List or restore conversation checkpoints"),
         ("help", "Show the list of available commands"),
@@ -757,6 +774,16 @@ fn microclaw_command_menu() -> Vec<BotCommand> {
     .into_iter()
     .map(|(command, description)| BotCommand::new(command, description))
     .collect()
+}
+
+/// The startup warning for a bot whose privacy mode is on.
+fn privacy_mode_warning(channel: &str) -> String {
+    format!(
+        "Telegram channel '{channel}': the bot's privacy mode is on, so in groups it only receives \
+         /commands and replies to its own messages; @mentions and normal group talk never reach it. \
+         Make the bot a group admin, or turn privacy off with @BotFather /setprivacy and re-add the \
+         bot to each group."
+    )
 }
 
 pub async fn start_telegram_bot(
@@ -774,6 +801,11 @@ pub async fn start_telegram_bot(
 
     if let Ok(me) = bot.get_me().await {
         ctx.bot_user_id = Some(me.user.id.0);
+        if !me.can_read_all_group_messages {
+            // 1.2.5 live run: with privacy mode on, Telegram never delivered
+            // group @mentions, so the bot looked dead in a group.
+            warn!("{}", privacy_mode_warning(&ctx.channel_name));
+        }
         if let Some(actual_username) = me.user.username {
             let actual = actual_username.to_string();
             if !actual.is_empty() && actual != ctx.bot_username {
@@ -879,8 +911,12 @@ async fn handle_message(
     state: Arc<AppState>,
     tg_ctx: TelegramRuntimeContext,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // The dispatcher hands over one update per chat at a time. Translating
+    // stays in that order; the pipeline runs on its own task, so a message
+    // sent while a turn runs (`/stop`, a follow-up) is seen at once and not
+    // after the turn. The pipeline itself keeps one turn per chat.
     if let Some(inbound) = translate_message(&bot, &msg, &state, &tg_ctx).await {
-        process_inbound(state, inbound).await;
+        tokio::spawn(process_inbound(state, inbound));
     }
     Ok(())
 }
@@ -924,8 +960,15 @@ async fn translate_message(
     }
 
     let mut text = msg.text().unwrap_or("").to_string();
+    // A photo or file carries its words in the caption, so a mention there
+    // addresses the bot just like one in a text message.
     let addressed = chat_kind == ConversationKind::Private
-        || is_bot_addressed(msg, &text, &tg_ctx.bot_username, tg_ctx.bot_user_id);
+        || is_bot_addressed(
+            msg,
+            msg.text().or(msg.caption()).unwrap_or(""),
+            &tg_ctx.bot_username,
+            tg_ctx.bot_user_id,
+        );
     let sender_name = msg
         .from
         .as_ref()
@@ -1137,12 +1180,16 @@ fn is_bot_addressed(
         .contains(&bot_mention.to_ascii_lowercase());
     let text_mentions_bot = bot_user_id
         .map(|bot_id| {
-            msg.entities().is_some_and(|entities| {
-                entities.iter().any(|e| match &e.kind {
-                    teloxide::types::MessageEntityKind::TextMention { user } => user.id.0 == bot_id,
-                    _ => false,
+            msg.entities()
+                .or(msg.caption_entities())
+                .is_some_and(|entities| {
+                    entities.iter().any(|e| match &e.kind {
+                        teloxide::types::MessageEntityKind::TextMention { user } => {
+                            user.id.0 == bot_id
+                        }
+                        _ => false,
+                    })
                 })
-            })
         })
         .unwrap_or(false);
     let replied_to_bot = msg
@@ -1183,7 +1230,9 @@ async fn handle_callback_query(
         .username
         .clone()
         .unwrap_or_else(|| q.from.first_name.clone());
-    process_button_tap(
+    // On its own task, like a message: a tap (an approval for a waiting
+    // coding agent, Stop on an alert) must not wait behind the chat's turn.
+    tokio::spawn(process_button_tap(
         state,
         ButtonTap {
             channel: ctx.channel_name.clone(),
@@ -1198,8 +1247,7 @@ async fn handle_callback_query(
             thread,
             bot_username: ctx.bot_username.clone(),
         },
-    )
-    .await;
+    ));
     Ok(())
 }
 
@@ -1674,16 +1722,48 @@ async fn send_streaming_response(
     } else {
         &answer
     };
-    let final_edit = bot.edit_message_text(chat_id, streaming_state.message_id, final_text);
-
-    // Try to edit - ParseMode doesn't work the same way for edits
-    if final_edit.await.is_err() {
+    // One message holds 4096 UTF-16 units: a longer reply cannot be an edit.
+    // The placeholder is removed and the caller sends the reply in parts.
+    if final_text.encode_utf16().count() > TELEGRAM_MAX_LEN {
         let _ = bot
-            .edit_message_text(chat_id, streaming_state.message_id, final_text)
+            .delete_message(chat_id, streaming_state.message_id)
             .await;
+        return Err("the reply is longer than one Telegram message".into());
     }
 
-    Ok(())
+    let mut last_error = None;
+    for attempt in 0..2 {
+        match bot
+            .edit_message_text(chat_id, streaming_state.message_id, final_text)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            // The last streamed edit already showed exactly this text.
+            Err(e) if edit_left_text_in_place(&e.to_string()) => return Ok(()),
+            Err(e) => {
+                last_error = Some(e.to_string());
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+    // The message still shows a placeholder or a partial text: remove it, so
+    // the caller's regular send (with the outbox behind it) is the reply.
+    let _ = bot
+        .delete_message(chat_id, streaming_state.message_id)
+        .await;
+    Err(format!(
+        "the final edit of the streamed reply failed: {}",
+        last_error.unwrap_or_default()
+    )
+    .into())
+}
+
+/// Telegram refuses an edit that changes nothing; the text is then already
+/// what the message shows.
+fn edit_left_text_in_place(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("not modified")
 }
 
 /// Returns `true` if the chunk reached Telegram through any of the attempts
@@ -1814,6 +1894,14 @@ mod tests {
 
     /// A partial quote populates `quote` with no `reply_to_message`; the
     /// referent must survive or a terse reply reaches the model contextless.
+    #[test]
+    fn privacy_mode_warning_says_how_to_fix_it() {
+        let w = super::privacy_mode_warning("telegram");
+        assert!(w.contains("privacy mode is on"));
+        assert!(w.contains("group admin"));
+        assert!(w.contains("/setprivacy"));
+    }
+
     #[test]
     fn test_reply_quote_context_prefers_partial_quote() {
         let got = pick_reply_quote(Some("only this paragraph"), None, None, None).unwrap();
@@ -2430,6 +2518,15 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_edit_counts_as_shown() {
+        assert!(edit_left_text_in_place(
+            "Bad Request: message is not modified: specified new message content and reply markup are exactly the same"
+        ));
+        assert!(!edit_left_text_in_place("Bad Request: MESSAGE_TOO_LONG"));
+        assert!(!edit_left_text_in_place("Too Many Requests: retry after 5"));
+    }
+
+    #[test]
     fn test_split_response_text_exact_4096() {
         let text = "a".repeat(4096);
         let chunks = split_response_text(&text);
@@ -2925,3 +3022,7 @@ commands:
         }
     }
 }
+
+#[cfg(test)]
+#[path = "telegram_stand_in_tests.rs"]
+mod stand_in_tests;

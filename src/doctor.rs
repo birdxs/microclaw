@@ -110,7 +110,7 @@ impl DoctorReport {
         microclaw doctor             Run the offline preflight checks\n  \
         microclaw doctor --online    …and verify the API key/model with a live request\n  \
         microclaw doctor delivery    Inspect durable delivery and retry health\n  \
-        microclaw doctor sandbox     Check container runtime + image readiness\n  \
+        microclaw doctor sandbox     Check the shell sandbox (OS sandbox, or Docker runtime + image)\n  \
         microclaw doctor --json      Machine-readable report"
 )]
 struct DoctorCli {
@@ -410,7 +410,7 @@ fn migrate_channels_to_accounts(cfg: &mut Config) -> usize {
             .or_insert_with(|| serde_yaml::Value::Bool(true));
     }
 
-    let channels_to_migrate: [(&str, &[&str]); 4] = [
+    let channels_to_migrate: [(&str, &[&str]); 3] = [
         (
             "telegram",
             &["bot_token", "bot_username", "allowed_groups", "no_mention"],
@@ -427,20 +427,6 @@ fn migrate_channels_to_accounts(cfg: &mut Config) -> usize {
         (
             "slack",
             &["bot_token", "app_token", "bot_username", "allowed_channels"],
-        ),
-        (
-            "feishu",
-            &[
-                "app_id",
-                "app_secret",
-                "connection_mode",
-                "domain",
-                "allowed_chats",
-                "webhook_path",
-                "verification_token",
-                "encrypt_key",
-                "bot_username",
-            ],
         ),
     ];
 
@@ -486,6 +472,7 @@ fn build_report() -> DoctorReport {
     check_config(&mut report);
     check_channels(&mut report);
     check_data_dirs(&mut report);
+    check_memory_store(&mut report);
     check_acp_subagent_config(&mut report);
     check_web_fetch_validation(&mut report);
     check_context_layers(&mut report);
@@ -781,6 +768,68 @@ fn check_data_dirs(report: &mut DoctorReport) {
     }
 }
 
+fn check_memory_store(report: &mut DoctorReport) {
+    use crate::config::MemoryStoreBackend;
+    let config = match Config::load() {
+        Ok(cfg) => cfg,
+        Err(_) => return,
+    };
+    let (id, title) = ("storage.memory_store", "Long-term memory store");
+    match config.memory.backend {
+        MemoryStoreBackend::Sqlite => report.push(
+            id,
+            title,
+            CheckStatus::Pass,
+            "sqlite (in the local database)",
+            None,
+        ),
+        MemoryStoreBackend::Postgres => {
+            let fix = Some(
+                "Check `memory.postgres.url` and that the server is reachable; until it is, recall is skipped and new memories wait in the local queue.".to_string(),
+            );
+            let url = match config.memory.postgres.resolved_url() {
+                Ok(url) => url,
+                Err(e) => return report.push(id, title, CheckStatus::Fail, e, fix),
+            };
+            let probe = crate::db::open_postgres_store(&url).and_then(|pool| {
+                pool.run(|tx| {
+                    let memories: Option<i64> =
+                        crate::db::query_value(tx, "SELECT COUNT(*) FROM memories", &[])?;
+                    let vector: Option<String> = crate::db::query_value(
+                        tx,
+                        "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
+                        &[],
+                    )?;
+                    Ok((memories.unwrap_or(0), vector))
+                })
+            });
+            match probe {
+                Ok((memories, Some(vector))) => report.push(
+                    id,
+                    title,
+                    CheckStatus::Pass,
+                    format!("postgres reachable, {memories} memories, pgvector {vector}"),
+                    None,
+                ),
+                Ok((memories, None)) => report.push(
+                    id,
+                    title,
+                    CheckStatus::Warn,
+                    format!("postgres reachable, {memories} memories, pgvector not installed (keyword recall only)"),
+                    Some("Install the pgvector extension on the server to enable semantic recall.".to_string()),
+                ),
+                Err(e) => report.push(
+                    id,
+                    title,
+                    CheckStatus::Fail,
+                    e.to_string().trim_start_matches("Tool execution error: ").to_string(),
+                    fix,
+                ),
+            }
+        }
+    }
+}
+
 /// Create `dir` if needed and confirm a file can be written there, cleaning up
 /// the probe file. Returns a human-readable reason on failure.
 fn check_dir_writable(dir: &std::path::Path) -> Result<(), String> {
@@ -793,7 +842,7 @@ fn check_dir_writable(dir: &std::path::Path) -> Result<(), String> {
 
 /// Verify the configured LLM credentials with a live "hi" request (only when
 /// `online` is set, since `doctor` is otherwise hermetic). Reuses the same probe
-/// as the setup wizard. Runs on a dedicated thread because the probe uses
+/// as `microclaw setup`. Runs on a dedicated thread because the probe uses
 /// blocking HTTP and `doctor` runs inside an async runtime.
 fn check_llm_credentials(report: &mut DoctorReport, online: bool) {
     let config = match Config::load() {
@@ -1164,6 +1213,38 @@ fn check_acp_subagent_config(report: &mut DoctorReport) {
                     )
                 },
             );
+            if target.permission_mode.as_deref().unwrap_or("").trim().is_empty()
+                && !target.auto_approve
+            {
+                report.push(
+                    "subagents.acp.permission_mode",
+                    "ACP agent permission mode",
+                    CheckStatus::Warn,
+                    format!(
+                        "target '{}' has no permission_mode: the agent keeps its own starting mode and may never ask the chat",
+                        target.name.as_deref().unwrap_or("default")
+                    ),
+                    Some(
+                        "Set permission_mode on the target (Claude Code: default; Codex: read-only or auto)."
+                            .to_string(),
+                    ),
+                );
+            }
+            if let Some(repo) = target.repo.as_deref().filter(|r| !r.trim().is_empty()) {
+                let path = std::path::PathBuf::from(shellexpand::tilde(repo.trim()).into_owned());
+                let is_git = microclaw::engine::agent_workspace::repo_root(&path).is_some();
+                report.push(
+                    "subagents.acp.repo",
+                    "ACP agent repository",
+                    if is_git {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Fail
+                    },
+                    format!("repo={repo} (one git worktree per run)"),
+                    (!is_git).then(|| "Point `repo` at a git repository with at least one commit.".to_string()),
+                );
+            }
             if target.auto_approve {
                 report.push(
                     "subagents.acp.permissions",
@@ -1612,6 +1693,8 @@ struct SandboxFacts<'a> {
     /// `darwin`, `linux`, `windows` or `unknown`.
     platform: &'a str,
     mode_all: bool,
+    /// `sandbox.mode: auto` (the default): the OS sandbox when there is one.
+    mode_auto: bool,
     backend: SandboxBackend,
     local: Option<microclaw::engine::tool_runtime::local_sandbox::LocalSandboxKind>,
     docker_cli: bool,
@@ -1653,7 +1736,12 @@ fn describe_active_shell_sandbox(
             facts.local.map(local_kind).unwrap_or(ActiveSandbox::None)
         }
     };
-    let active = if !facts.mode_all {
+    let active = if facts.mode_auto {
+        match facts.backend {
+            SandboxBackend::Auto | SandboxBackend::Local => local_active(),
+            _ => container.unwrap_or(ActiveSandbox::None),
+        }
+    } else if !facts.mode_all {
         ActiveSandbox::None
     } else if facts.backend == SandboxBackend::Local {
         local_active()
@@ -1733,6 +1821,18 @@ fn describe_active_shell_sandbox(
             _ => "Install Docker, or keep approval mode on.".to_string(),
         });
         status = CheckStatus::Fail;
+    } else if facts.mode_auto {
+        detail.push_str(&format!(
+            " (sandbox.mode is `auto` but this machine has no OS sandbox). {approvals}."
+        ));
+        fix = Some(match facts.platform {
+            "linux" => "Install bubblewrap (`bwrap`), or use a kernel with Landlock.".to_string(),
+            _ => {
+                "Use `sandbox.mode: all` with `sandbox.backend: docker`, or keep approval mode on."
+                    .to_string()
+            }
+        });
+        status = CheckStatus::Warn;
     } else {
         let available = match facts.local {
             Some(kind) => format!(
@@ -1755,18 +1855,20 @@ fn describe_active_shell_sandbox(
 
 fn check_active_shell_sandbox(report: &mut DoctorReport) {
     let config = Config::load().ok();
-    let (mode_all, backend, approvals_on) = match &config {
+    let (mode_all, mode_auto, backend, approvals_on) = match &config {
         Some(config) => (
             matches!(config.sandbox.mode, SandboxMode::All),
+            matches!(config.sandbox.mode, SandboxMode::Auto),
             config.sandbox.backend,
             config.high_risk_tool_user_confirmation_required,
         ),
-        None => (false, SandboxBackend::Auto, true),
+        None => (false, true, SandboxBackend::Auto, true),
     };
     let platform = report.platform.clone();
     let facts = SandboxFacts {
         platform: &platform,
         mode_all,
+        mode_auto,
         backend,
         local: microclaw::engine::tool_runtime::local_sandbox::detect(),
         docker_cli: command_exists("docker"),
@@ -1794,11 +1896,12 @@ fn check_sandbox_config(report: &mut DoctorReport) {
     let mode_label = match config.sandbox.mode {
         SandboxMode::Off => "off",
         SandboxMode::All => "all",
+        SandboxMode::Auto => "auto",
     };
     report.push(
         "sandbox.mode",
         "Sandbox mode",
-        if matches!(config.sandbox.mode, SandboxMode::All) {
+        if !matches!(config.sandbox.mode, SandboxMode::Off) {
             CheckStatus::Pass
         } else {
             CheckStatus::Warn
@@ -2332,12 +2435,32 @@ mod tests {
         SandboxFacts {
             platform,
             mode_all,
+            mode_auto: false,
             backend,
             local: None,
             docker_cli: false,
             podman_cli: false,
             approvals_on: true,
         }
+    }
+
+    #[test]
+    fn test_auto_mode_uses_the_os_sandbox_or_says_there_is_none() {
+        use microclaw::engine::tool_runtime::local_sandbox::LocalSandboxKind;
+        let mut f = facts("darwin", false, SandboxBackend::Auto);
+        f.mode_auto = true;
+        f.local = Some(LocalSandboxKind::Seatbelt);
+        f.docker_cli = true;
+        let (active, status, _, _) = describe_active_shell_sandbox(&f);
+        // Auto mode prefers the OS sandbox even when Docker is installed.
+        assert_eq!(active, ActiveSandbox::Seatbelt);
+        assert_eq!(status, CheckStatus::Pass);
+        f.local = None;
+        let (active, status, detail, fix) = describe_active_shell_sandbox(&f);
+        assert_eq!(active, ActiveSandbox::None);
+        assert_eq!(status, CheckStatus::Warn);
+        assert!(detail.contains("`auto`"), "{detail}");
+        assert!(fix.is_some());
     }
 
     #[test]

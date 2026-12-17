@@ -101,7 +101,9 @@ impl ToolExecutionPolicy {
 
 pub fn tool_risk(name: &str) -> ToolRisk {
     match name {
-        "bash" => ToolRisk::High,
+        // `subagents_merge` changes the repository's checked-out branch and
+        // runs the configured test command.
+        "bash" | "subagents_merge" => ToolRisk::High,
         "write_file"
         | "edit_file"
         | "apply_patch"
@@ -119,6 +121,7 @@ pub fn tool_risk(name: &str) -> ToolRisk {
         | "structured_memory_delete"
         | "structured_memory_update"
         | "agenda"
+        | "complete_onboarding"
         // Runs page scripts, writes screenshots and state files, rewrites
         // network routes, and keeps logins across chats: not read-only.
         | "browser" => ToolRisk::Medium,
@@ -223,6 +226,7 @@ pub fn tool_concurrency_class(name: &str) -> ToolConcurrencyClass {
         | "todo_write"
         | "sync_skills"
         | "subagents_send"
+        | "subagents_merge"
         | "subagents_focus"
         | "subagents_unfocus"
         | "subagents_kill"
@@ -260,11 +264,11 @@ pub fn validate_execution_policy(
     match policy {
         ToolExecutionPolicy::HostOnly => Ok(()),
         ToolExecutionPolicy::SandboxOnly => {
-            if sandbox_mode == SandboxMode::All && sandbox_runtime_available {
+            if sandbox_mode != SandboxMode::Off && sandbox_runtime_available {
                 Ok(())
             } else {
                 Err(format!(
-                    "Tool '{name}' requires sandbox runtime (policy: {}). Enable sandbox and ensure docker runtime is available.",
+                    "Tool '{name}' requires sandbox runtime (policy: {}). Turn the sandbox on (`sandbox.mode`) and make sure its backend is available (`microclaw doctor sandbox`).",
                     policy.as_str()
                 ))
             }
@@ -517,6 +521,17 @@ pub fn channel_listed(list: &[String], channel: &str) -> bool {
 pub const HIGH_RISK_APPROVED_KEY: &str = "__microclaw_high_risk_approved";
 
 /// Ask for approval when `policy` requires it for a tool of this `risk`.
+/// Remove the engine's own keys (`__microclaw_*`: the approval marker, the
+/// auth context; `__subagent_*`: the run's depth and budget) from tool
+/// arguments a model wrote. The engine adds them
+/// itself after a person approved; a model that writes the marker must not
+/// approve its own call.
+pub fn strip_reserved_input_keys(input: &mut serde_json::Value) {
+    if let serde_json::Value::Object(map) = input {
+        map.retain(|key, _| !key.starts_with("__microclaw_") && !key.starts_with("__subagent_"));
+    }
+}
+
 pub fn require_high_risk_approval_with_policy(
     policy: &ApprovalPolicy,
     name: &str,
@@ -551,7 +566,7 @@ fn approval_gate(
     } else {
         Some(
             ToolResult::error(format!(
-                "Approval required for high-risk tool '{name}' (risk: {}). Add `{HIGH_RISK_APPROVED_KEY}: true` only after explicit operator approval.",
+                "Approval required for high-risk tool '{name}' (risk: {}). A person has to approve it; nothing in the tool arguments can.",
                 risk.as_str(),
             ))
             .with_error_type("approval_required"),

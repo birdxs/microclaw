@@ -141,7 +141,7 @@ pub enum BudgetPhase {
 /// One limit and how far usage is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BudgetLine {
-    /// `daily`, `chat_daily`, `session` or `task_run`.
+    /// `daily`, `chat_daily`, `session`, `turn` or `task_run`.
     pub scope: &'static str,
     /// `tokens` or `cost_usd`.
     pub unit: &'static str,
@@ -163,6 +163,7 @@ impl BudgetLine {
             "daily" => "daily budget (all chats)",
             "chat_daily" => "daily budget for this chat",
             "session" => "budget for this session",
+            "turn" => "budget for one turn",
             _ => "budget for this task run",
         };
         format!(
@@ -308,6 +309,23 @@ pub async fn budget_lines(
             push("session", &t, b.per_session_tokens, b.per_session_cost_usd);
         }
     }
+    if let (None, Some(scope)) = (task_id, scope) {
+        if !exempt && (b.per_turn_tokens > 0 || b.per_turn_cost_usd > 0.0) {
+            if let Ok(t) = window_totals(
+                config,
+                db.clone(),
+                UsageWindow {
+                    chat_id: Some(chat_id),
+                    after_id: Some(scope.usage_watermark),
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                push("turn", &t, b.per_turn_tokens, b.per_turn_cost_usd);
+            }
+        }
+    }
     if let (Some(_), Some(scope)) = (task_id, scope) {
         if b.per_task_run_tokens > 0 || b.per_task_run_cost_usd > 0.0 {
             if let Ok(t) = window_totals(
@@ -371,11 +389,10 @@ pub async fn check(
     if !config.budgets.any() {
         return None;
     }
-    let lines = budget_lines(config, db, Some(chat_id), scope, phase).await;
-    lines
-        .iter()
-        .find(|l| l.exceeded())
-        .map(|l| budget_message(config.user_message_language, l, phase))
+    let lines = budget_lines(config, db.clone(), Some(chat_id), scope, phase).await;
+    let line = lines.iter().find(|l| l.exceeded())?;
+    let lang = crate::engine::messages::chat_language(config, db, chat_id).await;
+    Some(budget_message(lang, line, phase))
 }
 
 /// The agent loop's budget check: the open turn scope of the chat (if any)
@@ -557,6 +574,7 @@ pub async fn usage_report(config: &Config, db: Arc<Database>, chat_id: i64) -> S
                 "daily" => "daily (all chats)",
                 "chat_daily" => "daily (this chat)",
                 "session" => "this session",
+                "turn" => "per turn",
                 _ => "per task run",
             };
             out.push_str(&format!(

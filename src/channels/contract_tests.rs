@@ -107,6 +107,8 @@ struct RecordingAdapter {
     part_limit: AtomicUsize,
     /// Fail the n-th (1-based) reply part once (0 = none).
     fail_part_once: AtomicUsize,
+    /// `send_text` refuses exactly this text (what an outbox retry sends).
+    fail_text: Mutex<Option<String>>,
     next_id: AtomicUsize,
 }
 
@@ -145,6 +147,9 @@ impl ChannelAdapter for RecordingAdapter {
     }
 
     async fn send_text(&self, _chat: &str, text: &str) -> Result<(), String> {
+        if self.fail_text.lock().unwrap().as_deref() == Some(text) {
+            return Err("platform refused the text".to_string());
+        }
         self.record(Sent::Text(text.to_string()));
         Ok(())
     }
@@ -251,12 +256,37 @@ impl ChannelAdapter for RecordingAdapter {
 // Scripted model
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum Script {
+/// One model response of a planned turn (`Script::Plan`).
+#[derive(Clone, Debug)]
+pub(crate) enum Planned {
+    /// Call `send_message` with this text.
+    Send(String),
+    /// Write this text and call a harmless tool in the same step.
+    Aside(String),
+    /// End the turn with this text.
+    Final(String),
+    /// End the turn with no visible text.
+    Empty,
+    /// End the turn with this text, cut off at the output limit.
+    CutOff(String),
+    /// Call this tool with this input.
+    Tool(&'static str, serde_json::Value),
+    /// Note the message being answered in `seen`, wait for a gate permit,
+    /// then end the turn with this text.
+    Gated(String),
+}
+
+#[derive(Clone)]
+pub(crate) enum Script {
+    /// Answer every model call that offers tools with the next planned
+    /// response; an exhausted plan answers `plan exhausted`.
+    Plan(Arc<Mutex<std::collections::VecDeque<Planned>>>),
     /// Answer with text.
     Reply,
-    /// Call `send_message`, then answer with text.
+    /// Call `send_message`, then answer with different text.
     SendMessageThenReply,
+    /// Call `send_message` with the text of the final answer, then answer.
+    SendMessageSameAsReply,
     /// Call a high-risk tool (`bash`), then answer with text.
     HighRiskTool,
     /// Wait at the gate, then answer with `reply N` (N counts the turns).
@@ -324,9 +354,64 @@ impl LlmProvider for ScriptedLlm {
             stop_reason: Some("tool_use".into()),
             usage: None,
         };
+        if let (Script::Plan(plan), true) = (&self.script, tools.is_some()) {
+            let call = self.calls.load(Ordering::SeqCst);
+            let text_block = |text: String| ResponseContentBlock::Text { text };
+            let end = |text: String, reason: &str| MessagesResponse {
+                content: vec![text_block(text)],
+                stop_reason: Some(reason.into()),
+                usage: None,
+            };
+            let next = plan.lock().unwrap().pop_front();
+            if let Some(Planned::Gated(text)) = next {
+                self.seen.lock().unwrap().push(last_user_text(&messages));
+                self.gate.acquire().await.expect("gate stays open").forget();
+                return Ok(end(text, "end_turn"));
+            }
+            return Ok(match next {
+                None | Some(Planned::Gated(_)) => end("plan exhausted".into(), "end_turn"),
+                Some(Planned::Final(text)) => end(text, "end_turn"),
+                Some(Planned::CutOff(text)) => end(text, "max_tokens"),
+                Some(Planned::Empty) => end(String::new(), "end_turn"),
+                Some(Planned::Send(text)) => MessagesResponse {
+                    content: vec![ResponseContentBlock::ToolUse {
+                        id: format!("plan-send-{call}"),
+                        name: "send_message".into(),
+                        input: json!({ "text": text }),
+                        thought_signature: None,
+                    }],
+                    stop_reason: Some("tool_use".into()),
+                    usage: None,
+                },
+                Some(Planned::Tool(name, input)) => MessagesResponse {
+                    content: vec![ResponseContentBlock::ToolUse {
+                        id: format!("plan-call-{call}"),
+                        name: name.into(),
+                        input,
+                        thought_signature: None,
+                    }],
+                    stop_reason: Some("tool_use".into()),
+                    usage: None,
+                },
+                Some(Planned::Aside(text)) => MessagesResponse {
+                    content: vec![
+                        text_block(text),
+                        ResponseContentBlock::ToolUse {
+                            id: format!("plan-tool-{call}"),
+                            name: "get_current_time".into(),
+                            input: json!({}),
+                            thought_signature: None,
+                        },
+                    ],
+                    stop_reason: Some("tool_use".into()),
+                    usage: None,
+                },
+            });
+        }
         // Side calls without tools (titles, reviewers) just get text.
         if tools.is_some() && !has_tool_result(&messages) {
-            match self.script {
+            match &self.script {
+                Script::Plan(_) => {}
                 Script::Reply => {}
                 Script::LongReply => {
                     return Ok(MessagesResponse {
@@ -339,6 +424,12 @@ impl LlmProvider for ScriptedLlm {
                 }
                 Script::SendMessageThenReply => {
                     return Ok(tool_use("send_message", json!({"text": "sent by tool"})))
+                }
+                Script::SendMessageSameAsReply => {
+                    return Ok(tool_use(
+                        "send_message",
+                        json!({"text": "reply from agent"}),
+                    ))
                 }
                 Script::HighRiskTool => {
                     return Ok(tool_use("bash", json!({"command": "echo contract"})))
@@ -387,10 +478,6 @@ struct ChannelCase {
     has_message_ids: bool,
     /// The platform timestamps messages, so stale ones can be told.
     has_timestamps: bool,
-    /// Whether the agent may deliver plain text with `send_message`. The
-    /// engine disables that on Feishu (attachments only) so the reaction
-    /// protocol in the final reply can run.
-    text_send_message: bool,
     /// What the channel does with a group message that does not address the
     /// bot. `None` = the channel has no group conversations.
     unaddressed_group: Option<Unaddressed>,
@@ -400,9 +487,6 @@ struct ChannelCase {
 enum Unaddressed {
     /// Stored for group catch-up, not answered.
     Stored,
-    /// Dropped before the pipeline: the channel keeps unaddressed chatter
-    /// out of session history on purpose.
-    DroppedByAdapter,
 }
 
 struct Harness {
@@ -414,6 +498,73 @@ struct Harness {
     seen: Arc<Mutex<Vec<String>>>,
     channel: String,
     _dir: tempfile::TempDir,
+}
+
+/// An `AppState` whose model is a script and whose only channel is
+/// `adapter`. The contract harness uses it with the recording adapter; the
+/// platform stand-in tests use it with a channel's real adapter.
+pub(crate) struct ScriptedState {
+    pub state: Arc<AppState>,
+    pub llm_calls: Arc<AtomicUsize>,
+    /// `Script::GatedReply` takes one permit per turn.
+    pub gate: Arc<tokio::sync::Semaphore>,
+    pub seen: Arc<Mutex<Vec<String>>>,
+}
+
+pub(crate) fn scripted_state(
+    cfg: &Config,
+    adapter: Arc<dyn ChannelAdapter>,
+    script: Script,
+) -> ScriptedState {
+    let runtime_dir = cfg.runtime_data_dir();
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let mut registry = ChannelRegistry::new();
+    registry.register(adapter);
+    let channel_registry = Arc::new(registry);
+
+    let db = Arc::new(Database::new(&runtime_dir).unwrap());
+    let memory_backend = Arc::new(crate::memory_backend::MemoryBackend::local_only(db.clone()));
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let llm: Box<dyn LlmProvider> = Box::new(ScriptedLlm {
+        script,
+        calls: llm_calls.clone(),
+        gate: gate.clone(),
+        seen: seen.clone(),
+    });
+    let state = Arc::new(AppState {
+        config: cfg.clone(),
+        channel_registry: channel_registry.clone(),
+        db: db.clone(),
+        memory: Arc::new(crate::memory::MemoryManager::new(&runtime_dir)),
+        skills: Arc::new(crate::skills::SkillManager::from_skills_dir(
+            &cfg.skills_data_dir(),
+        )),
+        hooks: Arc::new(crate::hooks::HookManager::for_tests()),
+        llm: Arc::from(llm),
+        llm_provider_overrides: Arc::new(tokio::sync::RwLock::new(Default::default())),
+        llm_model_overrides: Arc::new(tokio::sync::RwLock::new(Default::default())),
+        embedding: None,
+        memory_backend: memory_backend.clone(),
+        tools: Arc::new(crate::tools::ToolRegistry::new(
+            cfg,
+            channel_registry,
+            db,
+            memory_backend,
+        )),
+        chat_turn_queue: Arc::new(crate::chat_turn_queue::ChatTurnQueue::new(20)),
+        skill_review_queue: crate::skill_review::build_skill_review_channel().0,
+        metric_exporter: None,
+        trace_exporter: None,
+        log_exporter: None,
+    });
+    ScriptedState {
+        state,
+        llm_calls,
+        gate,
+        seen,
+    }
 }
 
 impl Harness {
@@ -449,49 +600,15 @@ impl Harness {
             fail_replies: AtomicBool::new(false),
             part_limit: AtomicUsize::new(0),
             fail_part_once: AtomicUsize::new(0),
+            fail_text: Mutex::new(None),
             next_id: AtomicUsize::new(0),
         });
-        let mut registry = ChannelRegistry::new();
-        registry.register(adapter.clone());
-        let channel_registry = Arc::new(registry);
-
-        let db = Arc::new(Database::new(&runtime_dir).unwrap());
-        let memory_backend = Arc::new(crate::memory_backend::MemoryBackend::local_only(db.clone()));
-        let llm_calls = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let llm: Box<dyn LlmProvider> = Box::new(ScriptedLlm {
-            script,
-            calls: llm_calls.clone(),
-            gate: gate.clone(),
-            seen: seen.clone(),
-        });
-        let state = Arc::new(AppState {
-            config: cfg.clone(),
-            channel_registry: channel_registry.clone(),
-            db: db.clone(),
-            memory: Arc::new(crate::memory::MemoryManager::new(&runtime_dir)),
-            skills: Arc::new(crate::skills::SkillManager::from_skills_dir(
-                &cfg.skills_data_dir(),
-            )),
-            hooks: Arc::new(crate::hooks::HookManager::for_tests()),
-            llm: Arc::from(llm),
-            llm_provider_overrides: Arc::new(tokio::sync::RwLock::new(Default::default())),
-            llm_model_overrides: Arc::new(tokio::sync::RwLock::new(Default::default())),
-            embedding: None,
-            memory_backend: memory_backend.clone(),
-            tools: Arc::new(crate::tools::ToolRegistry::new(
-                &cfg,
-                channel_registry,
-                db,
-                memory_backend,
-            )),
-            chat_turn_queue: Arc::new(crate::chat_turn_queue::ChatTurnQueue::new(20)),
-            skill_review_queue: crate::skill_review::build_skill_review_channel().0,
-            metric_exporter: None,
-            trace_exporter: None,
-            log_exporter: None,
-        });
+        let ScriptedState {
+            state,
+            llm_calls,
+            gate,
+            seen,
+        } = scripted_state(&cfg, adapter.clone(), script);
         Harness {
             case,
             state,
@@ -608,8 +725,6 @@ async fn fixture(
         "discord" => crate::channels::discord::contract_inbound(sample),
         #[cfg(feature = "channel-slack")]
         "slack" => crate::channels::slack::contract_inbound(sample),
-        #[cfg(feature = "channel-feishu")]
-        "feishu" => crate::channels::feishu::contract_inbound(sample),
         #[cfg(feature = "channel-webhook")]
         "webhook" => crate::channels::webhook::contract_inbound(scratch, sample),
         other => panic!("no contract fixture for channel '{other}'"),
@@ -729,7 +844,7 @@ async fn unaddressed_group_message_is_not_answered(case: &'static ChannelCase) {
                 h.base()
             );
         }
-        None => assert_eq!(expected, Unaddressed::DroppedByAdapter, "{}", h.base()),
+        None => panic!("{}: an adapter must not drop group chatter", h.base()),
     }
     assert!(h.adapter.sent().is_empty(), "{}: nothing is sent", h.base());
     assert_eq!(h.calls(), 0);
@@ -744,28 +859,35 @@ async fn unaddressed_group_message_is_not_answered(case: &'static ChannelCase) {
     assert_eq!(h.replies(), ["reply from agent"]);
 }
 
-async fn final_reply_is_suppressed_after_send_message(case: &'static ChannelCase) {
-    let h = Harness::new(case, Script::SendMessageThenReply, |_, _| {});
+async fn final_reply_is_suppressed_when_it_repeats_send_message(case: &'static ChannelCase) {
+    let h = Harness::new(case, Script::SendMessageSameAsReply, |_, _| {});
     let msg = h.private("tell me through the tool").await;
     let outcome = h.run(msg.clone()).await;
     let sent = h.adapter.sent();
-    if !case.text_send_message {
-        // The tool call is refused, so the final reply is the only output.
-        assert_eq!(outcome, InboundOutcome::Replied, "{}", h.base());
-        assert!(
-            !sent.contains(&Sent::Text("sent by tool".into())),
-            "{sent:?}"
-        );
-        assert_eq!(h.replies(), ["reply from agent"]);
-        return;
-    }
     assert_eq!(outcome, InboundOutcome::ReplySuppressed, "{}", h.base());
+    assert!(
+        sent.contains(&Sent::Text("reply from agent".into())),
+        "{}: send_message delivers through the adapter: {sent:?}",
+        h.base()
+    );
+    assert!(h.replies().is_empty(), "{}: no second copy", h.base());
+    assert_eq!(h.calls(), 2);
+}
+
+/// `send_message` sent a first part; the final reply is the rest of the
+/// answer and must reach the chat.
+async fn final_reply_is_delivered_after_a_different_send_message(case: &'static ChannelCase) {
+    let h = Harness::new(case, Script::SendMessageThenReply, |_, _| {});
+    let msg = h.private("tell me in two parts").await;
+    let outcome = h.run(msg.clone()).await;
+    let sent = h.adapter.sent();
+    assert_eq!(outcome, InboundOutcome::Replied, "{}", h.base());
     assert!(
         sent.contains(&Sent::Text("sent by tool".into())),
         "{}: send_message delivers through the adapter: {sent:?}",
         h.base()
     );
-    assert!(h.replies().is_empty(), "{}: no second copy", h.base());
+    assert_eq!(h.replies(), ["reply from agent"], "{}", h.base());
     assert_eq!(h.calls(), 2);
 }
 
@@ -931,6 +1053,64 @@ async fn failed_send_lands_in_the_outbox(case: &'static ChannelCase) {
         "{}",
         h.base()
     );
+}
+
+/// The outbox gives up on a reply: the chat gets a short notice, and a note
+/// for the model's next turn says the reply was never seen.
+async fn a_reply_the_outbox_gives_up_on_is_reported(case: &'static ChannelCase) {
+    let h = Harness::new(case, Script::Reply, |_, _| {});
+    let base = h.base();
+    h.adapter.fail_replies.store(true, Ordering::SeqCst);
+    *h.adapter.fail_text.lock().unwrap() = Some("reply from agent".to_string());
+    let msg = h.private("answer me").await;
+    assert_eq!(
+        h.run(msg.clone()).await,
+        InboundOutcome::ReplyQueuedToOutbox,
+        "{base}"
+    );
+
+    // One attempt short of the limit, due now.
+    let due = chrono::Utc::now().to_rfc3339();
+    let rows = h.state.db.list_due_outbox_messages(&due, 10).unwrap();
+    assert_eq!(rows.len(), 1, "{base}");
+    h.state
+        .db
+        .mark_outbox_retry(rows[0].id, 7, Some("2000-01-01T00:00:00Z"), "down", false)
+        .unwrap();
+    crate::outbox::flush_outbox_once(&h.state, 50).await;
+
+    assert_eq!(h.state.db.count_outbox_pending().unwrap(), 0, "{base}");
+    let notices: Vec<String> = h
+        .adapter
+        .sent()
+        .into_iter()
+        .filter_map(|s| match s {
+            Sent::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{base}: one notice, {notices:?}");
+    assert!(
+        notices[0].contains("could not be delivered"),
+        "{base}: {notices:?}"
+    );
+    let stored = h.stored(&msg);
+    assert!(
+        stored.iter().any(|(content, from_bot)| !from_bot
+            && content.starts_with("[undelivered reply]")
+            && content.contains("reply from agent")),
+        "{base}: the model is told on its next turn: {stored:?}"
+    );
+
+    // Giving up is reported once.
+    crate::outbox::flush_outbox_once(&h.state, 50).await;
+    let texts = h
+        .adapter
+        .sent()
+        .iter()
+        .filter(|s| matches!(s, Sent::Text(_)))
+        .count();
+    assert_eq!(texts, 1, "{base}");
 }
 
 /// A reply split into three parts whose second part fails: the first part
@@ -1483,6 +1663,9 @@ async fn subagent_report_turn_acts_for_the_requester_fail_closed(case: &'static 
 
 // --- the channels ----------------------------------------------------------
 
+mod invariant;
+mod scheduled;
+
 macro_rules! contract {
     ($module:ident, $feature:literal, $case:expr) => {
         #[cfg(feature = $feature)]
@@ -1501,6 +1684,41 @@ macro_rules! contract {
                         .capabilities(),
                     CASE.declaration.capabilities
                 );
+            }
+
+            #[tokio::test]
+            async fn delivery_invariant_holds_for_generated_turns() {
+                super::invariant::holds_for_generated_turns(&CASE).await;
+            }
+
+            #[tokio::test]
+            async fn scheduled_run_that_sends_its_answer_delivers_it_once() {
+                super::scheduled::run_that_sends_its_answer_delivers_it_once(&CASE).await;
+            }
+
+            #[tokio::test]
+            async fn scheduled_run_delivers_tool_text_and_a_different_answer() {
+                super::scheduled::run_delivers_tool_text_and_a_different_answer(&CASE).await;
+            }
+
+            #[tokio::test]
+            async fn scheduled_run_whose_answer_is_refused_is_delivered_later() {
+                super::scheduled::run_whose_answer_is_refused_is_delivered_later(&CASE).await;
+            }
+
+            #[tokio::test]
+            async fn scheduled_run_sees_its_own_task_in_the_list() {
+                super::scheduled::run_sees_its_own_task_in_the_list(&CASE).await;
+            }
+
+            #[tokio::test]
+            async fn scheduled_run_waits_for_the_turn_in_its_chat() {
+                super::scheduled::run_waits_for_the_turn_in_its_chat(&CASE).await;
+            }
+
+            #[tokio::test]
+            async fn messages_and_tasks_at_once_keep_one_whole_session() {
+                super::scheduled::messages_and_tasks_at_once_keep_one_whole_session(&CASE).await;
             }
 
             #[tokio::test]
@@ -1524,8 +1742,13 @@ macro_rules! contract {
             }
 
             #[tokio::test]
-            async fn final_reply_is_suppressed_after_send_message() {
-                super::final_reply_is_suppressed_after_send_message(&CASE).await;
+            async fn final_reply_is_suppressed_when_it_repeats_send_message() {
+                super::final_reply_is_suppressed_when_it_repeats_send_message(&CASE).await;
+            }
+
+            #[tokio::test]
+            async fn final_reply_is_delivered_after_a_different_send_message() {
+                super::final_reply_is_delivered_after_a_different_send_message(&CASE).await;
             }
 
             #[tokio::test]
@@ -1541,6 +1764,11 @@ macro_rules! contract {
             #[tokio::test]
             async fn failed_send_lands_in_the_outbox() {
                 super::failed_send_lands_in_the_outbox(&CASE).await;
+            }
+
+            #[tokio::test]
+            async fn a_reply_the_outbox_gives_up_on_is_reported() {
+                super::a_reply_the_outbox_gives_up_on_is_reported(&CASE).await;
             }
 
             #[tokio::test]
@@ -1621,7 +1849,6 @@ contract!(
         ],
         has_message_ids: true,
         has_timestamps: true,
-        text_send_message: true,
         unaddressed_group: Some(Unaddressed::Stored),
     }
 );
@@ -1636,7 +1863,6 @@ contract!(
         chat_types: &[("discord", Private), ("discord", Group)],
         has_message_ids: true,
         has_timestamps: true,
-        text_send_message: true,
         unaddressed_group: Some(Unaddressed::Stored),
     }
 );
@@ -1649,21 +1875,6 @@ contract!(
         chat_types: &[("slack_dm", Private), ("slack", Group)],
         has_message_ids: true,
         has_timestamps: true,
-        text_send_message: true,
-        // Slack keeps unaddressed channel chatter out of session history.
-        unaddressed_group: Some(Unaddressed::DroppedByAdapter),
-    }
-);
-
-contract!(
-    feishu,
-    "channel-feishu",
-    ChannelCase {
-        declaration: &caps::FEISHU,
-        chat_types: &[("feishu_dm", Private), ("feishu_group", Group)],
-        has_message_ids: true,
-        has_timestamps: true,
-        text_send_message: false,
         unaddressed_group: Some(Unaddressed::Stored),
     }
 );
@@ -1676,7 +1887,6 @@ contract!(
         chat_types: &[("webhook_dm", Private), ("webhook_group", Group)],
         has_message_ids: true,
         has_timestamps: true,
-        text_send_message: true,
         unaddressed_group: Some(Unaddressed::Stored),
     }
 );
